@@ -3,13 +3,51 @@ set -euo pipefail
 setopt null_glob
 umask 077
 
-# IOTA Guardian V6.4：精准状态、官方 Run 池容量、参与 Run 统计与本机实时仪表盘。
+# IOTA Guardian V6.4.1：精准状态、官方 Run 池容量、参与 Run 统计与本机实时仪表盘。
 [[ "$(uname -s)" == Darwin ]] || { echo "本脚本仅支持 macOS。"; exit 1; }
 [[ "$(id -u)" != 0 ]] || { echo "请使用当前登录用户运行，不要使用 sudo。"; exit 1; }
 GUI_DOMAIN="gui/$(id -u)"
 launchctl print "$GUI_DOMAIN" >/dev/null 2>&1 || { echo "请在已登录桌面的 Mac 终端运行。"; exit 1; }
 
-VERSION="6.4.0"
+# /usr/bin/python3 需要 Xcode 或 Command Line Tools。先确认实际解释器存在，
+# 避免在新 Mac 上触发 xcode-select 安装弹窗。
+ensure_python() (
+  local developer_dir marker updates label
+  developer_dir=$(/usr/bin/xcode-select -p 2>/dev/null || true)
+  if [[ -n "$developer_dir" ]] &&
+     [[ -x "$developer_dir/usr/bin/python3" ||
+        -x "$developer_dir/Toolchains/XcodeDefault.xctoolchain/usr/bin/python3" ]] &&
+     /usr/bin/python3 --version >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [[ ! -x /Library/Developer/CommandLineTools/usr/bin/python3 ]]; then
+    echo "正在通过 Apple 软件更新安装命令行工具，可能需要输入本机管理员密码。"
+    # 与 Homebrew 安装程序一样，让 softwareupdate 列出命令行工具。
+    marker=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+    if [[ ! -e "$marker" && ! -L "$marker" ]]; then
+      /usr/bin/sudo /usr/bin/touch "$marker"
+      trap '/usr/bin/sudo /bin/rm -f "$marker"' EXIT
+    fi
+
+    updates=$(LC_ALL=C /usr/sbin/softwareupdate --list) || return 1
+    label=$(printf '%s\n' "$updates" |
+      /usr/bin/sed -nE 's/^[[:space:]]*\*[[:space:]]*Label:[[:space:]]*(Command Line Tools for Xcode.*)$/\1/p' |
+      /usr/bin/sort -V | /usr/bin/tail -n 1) || return 1
+    if [[ -z "$label" ]]; then
+      echo "Apple 软件更新未列出命令行工具，监控安装已停止。" >&2
+      return 1
+    fi
+
+    /usr/bin/sudo /usr/sbin/softwareupdate --install "$label" || return 1
+  fi
+
+  /usr/bin/sudo /usr/bin/xcode-select --switch /Library/Developer/CommandLineTools || return 1
+  /usr/bin/python3 --version || return 1
+)
+ensure_python
+
+VERSION="6.4.1"
 BASE="$HOME/.iota-guardian"
 LAUNCH="$HOME/Library/LaunchAgents"
 MONITOR_LABEL="com.baibai.iota-guardian-v6.monitor"
@@ -26,7 +64,7 @@ done
 trap 'echo "安装未完成。备份：$BACKUP；请保留此目录，勿上传（含 Push URL）。" >&2' ZERR
 
 echo "=============================================="
-echo " IOTA Guardian V6.4 Run统计增强版"
+echo " IOTA Guardian V6.4.1 Run统计增强版"
 echo "=============================================="
 echo "只监控、记录、告警和清理旧日志，不控制或重启 IOTA。"
 echo
@@ -812,7 +850,7 @@ for label in "$MONITOR_LABEL" "$CLEAN_LABEL" "$REPORT_LABEL" "$POOL_LABEL"; do /
 mv "$STAGE" "$BACKUP/staged-install"; trap - ZERR
 
 echo
-echo "✅ IOTA Guardian V6.4 安装/升级完成"
+echo "✅ IOTA Guardian V6.4.1 安装/升级完成"
 echo "电脑：$(cat "$BASE/node_name")"
 echo "60秒检测一次；日志超过180秒才判定 STALE。"
 echo "TRAINING=真实计算；MERGING=合并；SYNCING=权重同步；CONFIRMED/PROCESSING=注册中；QUEUED=排队。"
