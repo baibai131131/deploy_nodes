@@ -224,12 +224,10 @@ make_certificate() {
   if [[ "$CERT_KIND" == "self-signed" ]]; then
     chmod 600 "$CERT_DIR/server.crt" "$CERT_DIR/server.key"
   fi
-  HY2_PIN_SHA256="$(openssl x509 -pubkey -in "$CERT_DIR/server.crt" 2>/dev/null | \
-    openssl pkey -pubin -outform DER 2>/dev/null | \
-    openssl dgst -sha256 -binary 2>/dev/null | base64 | tr -d '\r\n')"
   HY2_CERT_FINGERPRINT="$(openssl x509 -noout -fingerprint -sha256 -in "$CERT_DIR/server.crt" | cut -d= -f2)"
-  [[ -n "$HY2_PIN_SHA256" ]] || die "无法计算 HY2 证书指纹"
-  [[ -n "$HY2_CERT_FINGERPRINT" ]] || die "无法计算 Mihomo 证书指纹"
+  # The HY2 URI and Mihomo both pin the certificate, not just its public key.
+  HY2_PIN_SHA256="${HY2_CERT_FINGERPRINT//:/}"
+  [[ "$HY2_PIN_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || die "无法计算 HY2 证书指纹"
 }
 
 check_reality_target() {
@@ -276,10 +274,12 @@ select_socks_ports() {
 
 check_ports() {
   local port
-  [[ "$REALITY_PORT" != 80 && "$SUB_PORT" != 80 ]] || die "TCP/80 预留给证书验证"
-  local http_listeners
-  http_listeners="$(ss -H -lnt 'sport = :80')" || die "不能检查 TCP/80"
-  [[ -z "$http_listeners" ]] || die "TCP/80 已被占用，证书验证和自动续签需要此端口"
+  if [[ "$SUB_ENABLED" == 1 ]]; then
+    [[ "$REALITY_PORT" != 80 && "$SUB_PORT" != 80 ]] || die "TCP/80 预留给证书验证"
+    local http_listeners
+    http_listeners="$(ss -H -lnt 'sport = :80')" || die "不能检查 TCP/80"
+    [[ -z "$http_listeners" ]] || die "TCP/80 已被占用，证书验证和自动续签需要此端口。也可选择 install-file"
+  fi
   [[ "$SOCKS_ENABLED" == 0 || "$SOCKS_ENABLED" == 1 ]] || die "SOCKS_ENABLED 只能是 0 或 1"
   if [[ "$SUB_ENABLED" == 1 && "$REALITY_PORT" == "$SUB_PORT" ]]; then
     die "订阅端口和 REALITY 端口重复"
@@ -634,6 +634,7 @@ EOF
 
 write_subscription_files() {
   render_profiles "$SUB_DIR"
+  [[ "$SUB_ENABLED" == 1 ]] || return 0
 
   SUB_TOKEN="${SUB_TOKEN:-$(openssl rand -hex 24)}"
   SUB_PORT="${SUB_PORT:-18081}"
@@ -886,7 +887,7 @@ source_from_ssh() {
 
 prepare_access() {
   local scope="$1" consent="$2"
-  [[ "$consent" == --agree-tos ]] || die "请先阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后在命令末尾添加 --agree-tos"
+  [[ "$ACTION" == install-file || "$consent" == --agree-tos ]] || die "请先阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后在命令末尾添加 --agree-tos"
   case "$scope" in
     any) DIRECT_ACCESS=any ;;
     current) DIRECT_ACCESS="$(source_from_ssh)" ;;
@@ -958,13 +959,14 @@ replace_source() {
 prepare_certbot() {
   local -a packages=()
   command -v apt-get >/dev/null || die "公网版自动安装依赖需要 Debian 或 Ubuntu"
-  if [[ ! -x "$CERTBOT" ]]; then packages+=(python3-venv); fi
+  if [[ "$SUB_ENABLED" == 1 && ! -x "$CERTBOT" ]]; then packages+=(python3-venv); fi
   if [[ "$DIRECT_ACCESS" != any ]] && ! command -v nft >/dev/null; then packages+=(nftables); fi
   if (( ${#packages[@]} )); then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
     apt-get install -y --no-install-recommends "${packages[@]}"
   fi
+  [[ "$SUB_ENABLED" == 1 ]] || return 0
   mkdir -p "$ACME_DIR"/{config,work,logs}
   if [[ ! -x "$CERTBOT" ]]; then
     python3 -m venv "$ACME_DIR/venv"
@@ -984,7 +986,7 @@ issue_subscription_certificate() {
     --config-dir "$ACME_DIR/config" --work-dir "$ACME_DIR/work" --logs-dir "$ACME_DIR/logs" \
     --cert-name subscription --preferred-profile shortlived --ip-address "$SERVER_ADDR" \
     --http-01-address "$SERVER_ADDR" --keep-until-expiring ||
-    die "证书签发失败，请确认厂商安全组允许 TCP/80，并检查公网地址。不会降级为 HTTP。"
+    die "证书签发失败，请检查 TCP/80 入站。无需重装，可用 bash $0 install-file ${access} 生成离线 YAML。不会降级为 HTTP。"
   openssl verify -verify_ip "$SERVER_ADDR" -untrusted "$IP_TLS/chain.pem" "$IP_TLS/cert.pem" ||
     die "证书链或 IP 不匹配，已停止部署"
 }
@@ -1028,7 +1030,8 @@ public_firewall() {
   local port key mode=""
   local -a ports=(80)
   if [[ "$1" == services ]]; then
-    ports=("$REALITY_PORT" "$SUB_PORT")
+    ports=("$REALITY_PORT")
+    if [[ "$SUB_ENABLED" == 1 ]]; then ports+=("$SUB_PORT"); fi
     if [[ "$SOCKS_ENABLED" == 1 ]]; then ports+=("${ADS_PORTS[@]}"); fi
   fi
   if command -v ufw >/dev/null && LC_ALL=C ufw status | grep '^Status: active' >/dev/null; then
@@ -1098,6 +1101,9 @@ print_map() {
   printf 'VPS 地址  %s\n' "$SERVER_ADDR"
   if [[ "$SUB_ENABLED" == 1 ]]; then
     printf 'Clash 订阅备注  %s - Clash     订阅入口  %s:%s\n' "$SERVER_ADDR" "$SUB_HOST" "$SUB_PORT"
+  else
+    printf 'Clash 本地配置文件  %s/clash-all.yaml\n' "$SUB_DIR"
+    printf '通过 FinalShell 下载并导入 Clash Verge。当前没有在线订阅，也无需开启 SSH 转发。\n'
   fi
   if [[ "$SOCKS_ENABLED" == 1 ]]; then
     if [[ "$DIRECT_ACCESS" == any ]]; then
@@ -1234,7 +1240,8 @@ install_app() {
   require_root
   check_platform
   local access="${1:-}" consent="${2:-}"
-  [[ "$access" == current || "$access" == any ]] && [[ "$consent" == --agree-tos ]] || die "请阅读 help，选择访问范围并确认订户协议"
+  [[ "$access" == current || "$access" == any ]] || die "请选择 current 或 any，详见 help"
+  [[ "$ACTION" == install-file || "$consent" == --agree-tos ]] || die "请阅读 help，选择访问范围并确认订户协议"
   install_dependencies
   [[ ! -L "$APP_DIR" ]] || die "配置目录不能为符号链接"
   mkdir -p "$APP_DIR"
@@ -1251,6 +1258,7 @@ install_app() {
   local requested_clash_mixed_port="${CLASH_MIXED_PORT-}"
   load_state
   if [[ -s "$STATE_FILE" ]]; then
+    [[ "$ACTION" != install-file || "$SUB_ENABLED" == 0 ]] || die "已有 HTTPS 订阅，不做降级。请直接下载 $SUB_DIR/clash-all.yaml"
     if [[ "$DIRECT_ACCESS" == any && "$access" != any || "$DIRECT_ACCESS" != any && "$access" != current ]]; then
       die "重跑安装须保留原来的访问范围，已停止避免误开放"
     fi
@@ -1270,10 +1278,16 @@ install_app() {
   HY2_SNI="${requested_hy2_sni:-${HY2_SNI:-$SERVER_ADDR}}"
   SUB_PORT="${requested_sub_port:-${SUB_PORT:-18081}}"
   CLASH_MIXED_PORT="${requested_clash_mixed_port:-${CLASH_MIXED_PORT:-7897}}"
-  SUB_ENABLED=1
-  SUB_TOKEN="${SUB_TOKEN:-$(openssl rand -hex 24)}"
-  [[ "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ ]] || die "订阅路径需要 48 位随机十六进制字符"
-  SUB_SCHEME=https
+  if [[ "$ACTION" == install-file ]]; then
+    SUB_ENABLED=0
+    SUB_TOKEN=""
+    SUB_SCHEME=file
+  else
+    SUB_ENABLED=1
+    SUB_TOKEN="${SUB_TOKEN:-$(openssl rand -hex 24)}"
+    [[ "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ ]] || die "订阅路径需要 48 位随机十六进制字符"
+    SUB_SCHEME=https
+  fi
   SUB_HOST="$SERVER_ADDR"
   SOCKS_BIND="$SERVER_ADDR"
 
@@ -1296,8 +1310,10 @@ install_app() {
   install_binary xray
   install_binary hysteria
   prepare_certbot
-  public_firewall challenge
-  issue_subscription_certificate
+  if [[ "$SUB_ENABLED" == 1 ]]; then
+    public_firewall challenge
+    issue_subscription_certificate
+  fi
   configure_source
   make_keys
   make_certificate
@@ -1307,7 +1323,7 @@ install_app() {
   write_subscription_files
   save_state
   write_unit
-  write_renewal
+  if [[ "$SUB_ENABLED" == 1 ]]; then write_renewal; fi
   public_firewall services
   write_shares
   save_state
@@ -1330,7 +1346,7 @@ install_app() {
   subscription_probe || die "订阅自检失败，请检查服务及证书链"
   tcp_local_probe || die "TCP REALITY 实际连通性测试未通过；未将该节点标记为可用"
   print_map
-  ok "部署完成。查看订阅及账号：sudo cat $SHARE_FILE （请勿公开）"
+  ok "部署完成。查看节点及账号：sudo cat $SHARE_FILE （请勿公开）"
 }
 
 update_core() {
@@ -1350,15 +1366,20 @@ update_core() {
 
 usage() {
   cat <<'EOF'
-Ubuntu 24.04 / 26.04，amd64 或 arm64，需要 systemd、独立公网 IPv4 和空闲的 TCP/80。
+Ubuntu 24.04 / 26.04，amd64 或 arm64，需要 systemd 和独立公网 IPv4。
 此独立版使用 /etc/vps-dual-public，不会迁移或停止旧服务。端口冲突时停止。
+本地文件模式不申请公网证书，不需要 TCP/80 或 18081，不创建在线订阅。
+  bash vps-dual-public.sh install-file any
+  bash vps-dual-public.sh install-file current
+下载 /etc/vps-dual-public/subscriptions/clash-all.yaml 后导入 Clash Verge。
+在线订阅模式还需要公网可达的 TCP/80。可以从文件模式升级，保留原节点及密码。
 安装前阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后选择一条命令。
   bash vps-dual-public.sh install any --agree-tos
   bash vps-dual-public.sh install current --agree-tos
 any 允许从任意网络凭密码使用 SOCKS5。current 限制为当前 SSH 来源公网 IPv4，换网后执行 allow-current。
 标准 SOCKS5 登录没有传输加密，请在可信网络使用。10 个端口默认共用 VPS 出口。
 Clash 在订阅页导入以 clash-all.yaml 开头的综合配置链接。无需 SSH 转发。IP 证书自动续签。
-云安全组需允许 TCP 80（证书验证）、14443、18081、30852 到 30861 以及 UDP 18443。
+云安全组需允许 TCP 14443、30852 到 30861 以及 UDP 18443。仅在线模式额外需要 TCP 80、18081。
 首次安装可指定 SERVER_ADDR、REALITY_PORT、HY2_PORT、SUB_PORT、SOCKS_PORT 或 SOCKS_PORTS。
   SOCKS_PORT=32001 bash vps-dual-public.sh install any --agree-tos
   SOCKS_PORTS=30852,31020,32030,33040,34050,35060,36070,37080,38090,39100 bash vps-dual-public.sh install any --agree-tos
@@ -1368,7 +1389,7 @@ EOF
 }
 
 case "$ACTION" in
-  install)   install_app "${2:-}" "${3:-}" ;;
+  install|install-file) install_app "${2:-}" "${3:-}" ;;
   allow-current) replace_source ;;
   show)      show_config ;;
   map)       require_root; [[ -f "$STATE_FILE" ]] || die "尚未安装"; load_state; print_map ;;
