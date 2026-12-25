@@ -518,7 +518,7 @@ EOF
 
 clash_tcp_proxy() {
   cat <<EOF
-  - name: TCP-REALITY
+  - name: ${tcp_name}
     type: vless
     server: "${SERVER_ADDR}"
     port: ${REALITY_PORT}
@@ -538,7 +538,7 @@ EOF
 
 clash_hy2_proxy() {
   cat <<EOF
-  - name: HY2
+  - name: ${hy2_name}
     type: hysteria2
     server: "${SERVER_ADDR}"
     port: ${HY2_PORT}
@@ -566,49 +566,55 @@ proxies:
 EOF
 }
 
-write_subscription_files() {
-  mkdir -p "$SUB_DIR"
+# Render the previous format, too, so a labels-only upgrade can detect custom edits.
+render_profiles() {
+  local dest="$1" tcp_name=TCP-REALITY hy2_name=HY2
+  if [[ "${2:-named}" == named ]]; then
+    tcp_name="\"${SERVER_ADDR} - TCP-REALITY\""
+    hy2_name="\"${SERVER_ADDR} - HY2\""
+  fi
+  mkdir -p "$dest"
   {
     clash_header
     clash_tcp_proxy
-    cat <<'EOF'
+    cat <<EOF
 proxy-groups:
   - name: PROXY
     type: select
     proxies:
-      - TCP-REALITY
+      - ${tcp_name}
       - DIRECT
 rules:
   - MATCH,PROXY
 EOF
-  } >"${SUB_DIR}/clash-tcp.yaml"
+  } >"${dest}/clash-tcp.yaml"
 
   {
     clash_header
     clash_hy2_proxy
-    cat <<'EOF'
+    cat <<EOF
 proxy-groups:
   - name: PROXY
     type: select
     proxies:
-      - HY2
+      - ${hy2_name}
       - DIRECT
 rules:
   - MATCH,PROXY
 EOF
-  } >"${SUB_DIR}/clash-hy2.yaml"
+  } >"${dest}/clash-hy2.yaml"
 
   {
     clash_header
     clash_tcp_proxy
     clash_hy2_proxy
-    cat <<'EOF'
+    cat <<EOF
 proxy-groups:
   - name: AUTO
     type: url-test
     proxies:
-      - HY2
-      - TCP-REALITY
+      - ${hy2_name}
+      - ${tcp_name}
     url: https://www.gstatic.com/generate_204
     interval: 300
     tolerance: 80
@@ -616,8 +622,8 @@ proxy-groups:
   - name: FAILOVER
     type: fallback
     proxies:
-      - HY2
-      - TCP-REALITY
+      - ${hy2_name}
+      - ${tcp_name}
     url: https://www.gstatic.com/generate_204
     interval: 60
     lazy: false
@@ -626,14 +632,18 @@ proxy-groups:
     proxies:
       - FAILOVER
       - AUTO
-      - HY2
-      - TCP-REALITY
+      - ${hy2_name}
+      - ${tcp_name}
       - DIRECT
 rules:
   - MATCH,PROXY
 EOF
-  } >"${SUB_DIR}/clash-all.yaml"
-  chmod 600 "${SUB_DIR}"/*.yaml
+  } >"${dest}/clash-all.yaml"
+  chmod 600 "${dest}"/*.yaml
+}
+
+write_subscription_files() {
+  render_profiles "$SUB_DIR"
 
   SUB_TOKEN="${SUB_TOKEN:-$(openssl rand -hex 24)}"
   SUB_PORT="${SUB_PORT:-18081}"
@@ -933,8 +943,22 @@ print_tunnel() {
   printf ' %s@%s\n' "$ssh_user" "$SERVER_ADDR"
 }
 
+print_map() {
+  local port
+  printf 'VPS 地址  %s\n' "$SERVER_ADDR"
+  if [[ "$SUB_ENABLED" == 1 ]]; then
+    printf 'Clash 订阅备注  %s - Clash     订阅入口  %s:%s\n' "$SERVER_ADDR" "$SUB_HOST" "$SUB_PORT"
+  fi
+  if [[ "$SOCKS_ENABLED" == 1 ]]; then
+    printf 'AdsPower 环境备注                    电脑本地入口\n'
+    for port in "${ADS_PORTS[@]}"; do
+      printf '%-36s 127.0.0.1:%s\n' "${SERVER_ADDR} - ADS-${port}" "$port"
+    done
+  fi
+}
+
 write_shares() {
-  local host insecure pin_arg sub_url_host port tunnel
+  local out="${1:-$SHARE_FILE}" host insecure pin_arg sub_url_host port tunnel
   host="$(uri_host)"
   insecure=0
   pin_arg=""
@@ -942,39 +966,68 @@ write_shares() {
     insecure=1
     pin_arg="&pinSHA256=$(uri_encode "$HY2_PIN_SHA256")"
   fi
-  cat >"$SHARE_FILE" <<EOF
+  print_map >"$out"
+  cat >>"$out" <<EOF
+
+以下内容含账号和订阅密钥，请勿截图分享。
 VLESS-TCP-REALITY（主用）
-vless://${UUID}@${host}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp&headerType=none#VPS-TCP-REALITY
+vless://${UUID}@${host}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUBLIC_KEY}&sid=${REALITY_SHORT_ID}&type=tcp&headerType=none#$(uri_encode "$SERVER_ADDR")-TCP-REALITY
 
 Hysteria2（网络支持 UDP 时备用/加速）
-hysteria2://${HY2_PASSWORD}@${host}:${HY2_PORT}/?obfs=salamander&obfs-password=${HY2_OBFS_PASSWORD}&sni=${HY2_SNI}&insecure=${insecure}${pin_arg}#VPS-HY2
+hysteria2://${HY2_PASSWORD}@${host}:${HY2_PORT}/?obfs=salamander&obfs-password=${HY2_OBFS_PASSWORD}&sni=${HY2_SNI}&insecure=${insecure}${pin_arg}#$(uri_encode "$SERVER_ADDR")-HY2
 EOF
   if [[ "$SUB_ENABLED" == 1 ]]; then
     sub_url_host="$SUB_HOST"
     [[ "$sub_url_host" == *:* && "$sub_url_host" != \[*\] ]] && sub_url_host="[$sub_url_host]"
-    cat >>"$SHARE_FILE" <<EOF
+    cat >>"$out" <<EOF
 
-Clash/Mihomo 订阅（请妥善保管随机路径）
-TCP：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-tcp.yaml
-HY2：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-hy2.yaml
-自动选择+故障切换：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-all.yaml
+Clash/Mihomo 订阅  ${SERVER_ADDR}
+TCP：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-tcp.yaml?vps=${SERVER_ADDR}
+HY2：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-hy2.yaml?vps=${SERVER_ADDR}
+自动选择+故障切换：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-all.yaml?vps=${SERVER_ADDR}
 EOF
   fi
   if [[ "$SOCKS_ENABLED" == 1 ]]; then
     {
-      printf '\nAdsPower 选择自定义 Socks5，每个环境用一行，默认共用本机出口 IP。\n'
+      printf '\nAdsPower 选择自定义 Socks5，按上表端口对应备注，每行一个环境。默认共用 VPS %s 的出口。\n' "$SERVER_ADDR"
       printf '主机:端口:账号:密码\n'
       for port in "${ADS_PORTS[@]}"; do
         printf '127.0.0.1:%s:%s:%s\n' "$port" "${ADS_USERS[$port]}" "${ADS_PASSWORDS[$port]}"
       done
-    } >>"$SHARE_FILE"
+    } >>"$out"
   fi
   tunnel="$(print_tunnel)"
   if [[ -n "$tunnel" ]]; then
-    printf '\n在使用代理的电脑终端运行下面一整行。请核对 SSH 账号、端口和地址。使用 SOCKS5 或刷新本地订阅时保持窗口打开。\n%s\n' "$tunnel" >>"$SHARE_FILE"
+    printf '\n在使用代理的电脑终端运行下面一整行。请核对 SSH 账号、端口和地址。使用 SOCKS5 或刷新本地订阅时保持窗口打开。\n%s\n' "$tunnel" >>"$out"
   fi
-  chmod 600 "$SHARE_FILE"
+  chmod 600 "$out"
 }
+
+# Only replace files generated by this installer. Keep the listeners, token,
+# server settings, custom profiles and existing download paths intact.
+refresh_labels() (
+  require_root
+  [[ -f "$STATE_FILE" && -f "$SHARE_FILE" ]] || die "尚未安装"
+  load_state
+  valid_host "$SERVER_ADDR" || die "服务器地址无效"
+  local work file
+  work="$(mktemp -d "$APP_DIR/labels.XXXXXXXX")"
+  trap 'rm -rf -- "$work"' EXIT
+  render_profiles "$work/old" legacy
+  render_profiles "$work/new"
+  for file in clash-tcp.yaml clash-hy2.yaml clash-all.yaml; do
+    if ! cmp -s "$SUB_DIR/$file" "$work/old/$file" && ! cmp -s "$SUB_DIR/$file" "$work/new/$file"; then
+      die "$file 已手动修改或缺失，未更新任何文件。可用 map 单独查看端口对照表"
+    fi
+  done
+  write_shares "$work/share.txt"
+  for file in clash-tcp.yaml clash-hy2.yaml clash-all.yaml; do
+    mv -f "$work/new/$file" "$SUB_DIR/$file"
+  done
+  mv -f "$work/share.txt" "$SHARE_FILE"
+  print_map
+  ok "已更新节点名称和分享清单。原订阅链接继续有效，请在 Clash 中刷新订阅。"
+)
 
 show_config() {
   require_root
@@ -1210,7 +1263,7 @@ update_core() {
 
 usage() {
   cat <<'EOF'
-用法：sudo bash vps-dual-ads.sh [install|show|tunnel|status|diagnose|restart|update|uninstall]
+用法：sudo bash vps-dual-ads.sh [install|map|labels|show|tunnel|status|diagnose|restart|update|uninstall]
 独立版本：安装自己的核心、配置和 systemd 服务，不修改 vps-dual.sh 或 3X-UI。
 需要 Linux amd64/arm64 和 systemd，默认 install。安装前会显示系统版本并检查端口。
 公网节点：VLESS REALITY TCP/14443，Hysteria2 UDP/18443。请在云安全组允许这两个端口。
@@ -1218,6 +1271,9 @@ usage() {
 在 Clash Verge 的订阅页导入 show 输出的 clash-all.yaml 链接。刷新订阅也要开隧道。
 AdsPower 选择自定义 Socks5，主机 127.0.0.1，默认 30852 到 30861 共 10 个端口。
 每个端口有独立账号密码，见 show。默认共用一个 VPS 出口 IP，无需向公网开放 SOCKS5。
+map 显示 VPS 地址和 ADS 端口备注，不输出密码或订阅密钥。
+labels 为已安装的版本更新分享清单和 Clash 节点名，不重启服务。已有订阅可直接刷新。
+同一台电脑同时连接第二台 VPS 时，在第二台安装时另选端口，例如 SUB_PORT=18181 SOCKS_PORT=30952。
 tunnel 打印一条 SSH 转发命令。复制到使用代理的电脑终端运行，核对 SSH 地址、账号、端口并保持连接。
 原单端口版执行 install 可扩展为 10 个连续端口，保留旧端口账号。重装系统后需重新导入订阅和账号。
 已有其他代理时可设 SOCKS_ENABLED=0，不新增本脚本的 SOCKS5，不读取外部账号。
@@ -1235,7 +1291,9 @@ EOF
 case "$ACTION" in
   install)   install_app ;;
   show)      show_config ;;
-    tunnel)    require_root; [[ -f "$STATE_FILE" ]] || die "尚未安装"; load_state; print_tunnel ;;
+  map)       require_root; [[ -f "$STATE_FILE" ]] || die "尚未安装"; load_state; print_map ;;
+  labels)    refresh_labels ;;
+  tunnel)    require_root; [[ -f "$STATE_FILE" ]] || die "尚未安装"; load_state; print_tunnel ;;
   status)    require_root; load_state; systemctl --no-pager --full status "${APP_NAME}.service" "${APP_NAME}-hy2.service" || true; [[ "${SUB_ENABLED:-0}" == 1 ]] && systemctl --no-pager --full status "${APP_NAME}-subscriptions.service" || true ;;
   diagnose)  diagnose ;;
   restart)
