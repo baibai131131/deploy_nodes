@@ -134,6 +134,7 @@ save_state() {
     printf 'SUB_SCHEME=%q\n' "$SUB_SCHEME"
     printf 'SUB_HOST=%q\n' "$SUB_HOST"
     printf 'SUB_PROVIDER=%q\n' "$SUB_PROVIDER"
+    if [[ "$SUB_PROVIDER" == http ]]; then printf 'PRE_HTTP_PORT=%q\n' "$PRE_HTTP_PORT"; fi
   } >"${STATE_FILE}.new"
   mv -f "${STATE_FILE}.new" "$STATE_FILE"
   chmod 600 "$STATE_FILE"
@@ -655,7 +656,11 @@ write_subscription_files() {
   SUB_PORT="${SUB_PORT:-18081}"
   SUB_ENABLED="${SUB_ENABLED:-1}"
   valid_port "$SUB_PORT" || die "SUB_PORT 无效：$SUB_PORT"
-  SUB_SCHEME=https
+  if [[ "$SUB_PROVIDER" == http ]]; then
+    SUB_SCHEME=http
+  else
+    SUB_SCHEME=https
+  fi
   SUB_HOST="$SERVER_ADDR"
   printf '%s' "$SUB_TOKEN" >"$SUB_TOKEN_FILE"
   chmod 600 "$SUB_TOKEN_FILE"
@@ -715,12 +720,16 @@ class SubscriptionServer(http.server.ThreadingHTTPServer):
         finally:
             self.shutdown_request(sock)
 
-if len(sys.argv) != 7:
-    raise SystemExit("HTTPS certificate, key and public address required")
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-context.minimum_version = ssl.TLSVersion.TLSv1_2
-context.load_cert_chain(sys.argv[4], sys.argv[5])
-server = SubscriptionServer((sys.argv[6], port), Handler)
+if len(sys.argv) == 6 and sys.argv[4] == "--http":
+    context = None
+    allowed = {"clash-all.yaml"}
+elif len(sys.argv) == 7:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(sys.argv[4], sys.argv[5])
+else:
+    raise SystemExit("Missing subscription server parameters")
+server = SubscriptionServer((sys.argv[-1], port), Handler)
 server.serve_forever()
 PY
   chmod 700 "$SUB_SERVER_FILE"
@@ -728,7 +737,7 @@ PY
 
 subscription_probe() {
   [[ "${SUB_ENABLED:-0}" == 1 ]] || return 0
-  python3 - "$SUB_DIR" "$SUB_TOKEN_FILE" "$SUB_PORT" "$SERVER_ADDR" <<'PY'
+  python3 - "$SUB_DIR" "$SUB_TOKEN_FILE" "$SUB_PORT" "$SERVER_ADDR" "$SUB_SCHEME" <<'PY'
 import http.client
 from pathlib import Path
 import socket
@@ -736,9 +745,19 @@ import ssl
 import sys
 import time
 
-root, token_file, port, target = sys.argv[1:]
+root, token_file, port, target, scheme = sys.argv[1:]
 token = Path(token_file).read_text(encoding="ascii").strip()
-context = ssl.create_default_context()
+if scheme == "http":
+    names = ("clash-all.yaml",)
+    def connect():
+        return http.client.HTTPConnection(target, int(port), timeout=5)
+elif scheme == "https":
+    names = ("clash-all.yaml", "clash-tcp.yaml", "clash-hy2.yaml")
+    context = ssl.create_default_context()
+    def connect():
+        return http.client.HTTPSConnection(target, int(port), timeout=5, context=context)
+else:
+    sys.exit("无效的订阅类型")
 for i in range(20):
     try:
         with socket.create_connection((target, int(port)), timeout=3):
@@ -747,8 +766,8 @@ for i in range(20):
         if i == 19:
             sys.exit("订阅服务未开始监听")
         time.sleep(0.25)
-for name in ("clash-all.yaml", "clash-tcp.yaml", "clash-hy2.yaml"):
-    conn = http.client.HTTPSConnection(target, int(port), timeout=5, context=context)
+for name in names:
+    conn = connect()
     try:
         conn.request("GET", "/" + token + "/" + name)
         response = conn.getresponse()
@@ -756,14 +775,14 @@ for name in ("clash-all.yaml", "clash-tcp.yaml", "clash-hy2.yaml"):
             sys.exit("订阅内容校验失败：" + name)
     finally:
         conn.close()
-conn = http.client.HTTPSConnection(target, int(port), timeout=5, context=context)
+conn = connect()
 try:
     conn.request("GET", "/invalid/clash-all.yaml")
     if conn.getresponse().status != 404:
         sys.exit("无效订阅令牌未被拒绝")
 finally:
     conn.close()
-print("Clash 三份 HTTPS 订阅证书、内容和访问校验通过")
+print("Clash 综合订阅已通过本机校验" if scheme == "http" else "Clash 三份 HTTPS 订阅证书、内容和访问校验通过")
 PY
 }
 
@@ -835,11 +854,21 @@ EOF
 }
 
 write_sub_unit() {
-  local python_bin sub_exec
+  local python_bin sub_exec identity="User=root"
   if [[ "$SUB_ENABLED" == 1 ]]; then
     python_bin="$(command -v python3)"
     sub_exec="${python_bin} ${SUB_SERVER_FILE} ${SUB_DIR} ${SUB_TOKEN_FILE} ${SUB_PORT}"
-    if [[ "$SUB_PROVIDER" == lego ]]; then
+    if [[ "$SUB_PROVIDER" == http ]]; then
+      # Only the server code, one profile and its token are available to this unprivileged process.
+      identity="DynamicUser=yes
+CapabilityBoundingSet=
+LimitNOFILE=256
+TasksMax=64
+LoadCredential=serve.py:$SUB_SERVER_FILE
+LoadCredential=token:$SUB_TOKEN_FILE
+LoadCredential=clash-all.yaml:$SUB_DIR/clash-all.yaml"
+      sub_exec="$python_bin -I -B %d/serve.py %d %d/token $SUB_PORT --http $SERVER_ADDR"
+    elif [[ "$SUB_PROVIDER" == lego ]]; then
       sub_exec+=" ${LEGO_TLS}.crt ${LEGO_TLS}.key ${SERVER_ADDR}"
     else
       sub_exec+=" ${IP_TLS}/fullchain.pem ${IP_TLS}/privkey.pem ${SERVER_ADDR}"
@@ -852,7 +881,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+${identity}
 ExecStart=${sub_exec}
 Restart=on-failure
 RestartSec=3s
@@ -1182,7 +1211,10 @@ vless://${UUID}@${host}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&se
 Hysteria2（网络支持 UDP 时备用/加速）
 hysteria2://${HY2_PASSWORD}@${host}:${HY2_PORT}/?obfs=salamander&obfs-password=${HY2_OBFS_PASSWORD}&sni=${HY2_SNI}&insecure=${insecure}${pin_arg}#$(uri_encode "$SERVER_ADDR")-HY2
 EOF
-  if [[ "$SUB_ENABLED" == 1 ]]; then
+  if [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" == http ]]; then
+    printf '\nClash 综合订阅（HTTP 明文，请勿分享）\nhttp://%s:%s/%s/clash-all.yaml\n' \
+      "$SERVER_ADDR" "$SUB_PORT" "$SUB_TOKEN" >>"$out"
+  elif [[ "$SUB_ENABLED" == 1 ]]; then
     sub_url_host="$SUB_HOST"
     [[ "$sub_url_host" == *:* && "$sub_url_host" != \[*\] ]] && sub_url_host="[$sub_url_host]"
     cat >>"$out" <<EOF
@@ -1229,10 +1261,10 @@ EOF
 }
 
 print_link() {
-  [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" == https && "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ &&
+  [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" =~ ^https?$ && "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ &&
      "$SUB_TOKEN" == "$(<"$SUB_TOKEN_FILE")" ]] || die "在线订阅未启用或密钥不匹配"
-  printf '\nClash 综合订阅链接（请妥善保存，请勿公开）\nhttps://%s:%s/%s/clash-all.yaml\n' \
-    "$SERVER_ADDR" "$SUB_PORT" "$SUB_TOKEN"
+  printf '\nClash 综合订阅链接（请妥善保存，请勿公开）\n%s://%s:%s/%s/clash-all.yaml\n' \
+    "$SUB_SCHEME" "$SERVER_ADDR" "$SUB_PORT" "$SUB_TOKEN"
 }
 
 # Promote a file-only installation without re-rendering profiles or restarting either proxy.
@@ -1247,29 +1279,47 @@ subscribe() (
   check_address
   valid_port "$SUB_PORT" || die "订阅端口无效"
   if [[ "$SUB_ENABLED" == 1 ]]; then
-    subscription_probe || die "已有在线订阅，但 HTTPS 自检未通过。请检查订阅服务和证书。"
+    if [[ "$SUB_SCHEME" == http ]]; then
+      warn "已有 HTTP 明文订阅。传输中的链接和节点凭据可被读取或篡改。"
+      [[ "$ACTION" != subscribe ]] || die "请先用 http-off 关闭明文订阅，再启用 HTTPS"
+    fi
+    subscription_probe || die "已有在线订阅，但本机自检未通过。请检查订阅服务。"
     print_link
     exit 0
   fi
-  [[ "$ACTION" == subscribe && "${1:-}" == --agree-tos ]] ||
-    die "当前为本地文件模式。如同意 https://letsencrypt.org/repository/ 的订户协议，运行 bash $0 subscribe --agree-tos"
   [[ "$SUB_ENABLED" == 0 && "$SUB_SCHEME" == file ]] || die "无法识别现有订阅状态"
   local name port pending touched=0
-  for name in clash-tcp.yaml clash-hy2.yaml clash-all.yaml; do
+  local -a ports profiles
+  if [[ "$ACTION" == subscribe-http ]]; then
+    warn "HTTP 明文传输，链路上的第三方可能读取订阅链接、节点凭据或篡改配置。"
+    [[ "${1:-}" == --allow-http ]] || die "只有明确接受此风险才可添加 --allow-http"
+    PRE_HTTP_PORT="$SUB_PORT"
+    SUB_PROVIDER=http
+    SUB_PORT=18080
+    ports=("$SUB_PORT")
+    profiles=(clash-all.yaml)
+  else
+    [[ "$ACTION" == subscribe && "${1:-}" == --agree-tos ]] ||
+      die "当前为本地文件模式。如同意 https://letsencrypt.org/repository/ 的订户协议，运行 bash $0 subscribe --agree-tos"
+    [[ "$SUB_PORT" != 443 ]] || die "订阅端口不能与证书验证端口 443 重复"
+    SUB_PROVIDER=lego
+    ports=(443 "$SUB_PORT")
+    profiles=(clash-tcp.yaml clash-hy2.yaml clash-all.yaml)
+  fi
+  for name in "${profiles[@]}"; do
     [[ -s "$SUB_DIR/$name" && ! -L "$SUB_DIR/$name" ]] || die "缺少本地配置文件 $name 或文件为符号链接"
   done
-  [[ "$SUB_PORT" != 443 ]] || die "订阅端口不能与证书验证端口 443 重复"
-  for port in "$REALITY_PORT" "${ADS_PORTS[@]}"; do
-    [[ "$port" != 443 && "$port" != "$SUB_PORT" ]] || die "端口 $port 与已有节点冲突"
-  done
   local rows
-  for port in 443 "$SUB_PORT"; do
+  for port in "${ports[@]}"; do
+    [[ "$REALITY_PORT" != "$port" && ",$SOCKS_PORTS," != *",$port,"* ]] || die "端口 $port 与已有节点冲突"
     rows="$(ss -H -lnt "sport = :$port")" || die "无法检查 TCP/$port"
     [[ -z "$rows" ]] || die "TCP/$port 已被占用。已停止升级，未关闭任何现有服务。"
   done
-  need_cmd tar
-  need_cmd sha256sum
-  install_binary lego
+  if [[ "$SUB_PROVIDER" == lego ]]; then
+    need_cmd tar
+    need_cmd sha256sum
+    install_binary lego
+  fi
   pending="$(mktemp -d "$APP_DIR/subscribe.XXXXXXXX")"
   touch "$pending/rules"
   cp "$SHARE_FILE" "$pending/old-share"
@@ -1277,8 +1327,12 @@ subscribe() (
   rollback_subscription() {
     set +e
     if (( touched )); then
-      systemctl disable --now "$RENEW_UNIT.timer" "$APP_NAME-subscriptions.service" >/dev/null 2>&1
-      rm -f "$SUB_UNIT_FILE" "/etc/systemd/system/$RENEW_UNIT.timer" "/etc/systemd/system/$RENEW_UNIT.service"
+      if [[ "$SUB_PROVIDER" == lego ]]; then
+        systemctl disable --now "$RENEW_UNIT.timer" >/dev/null 2>&1
+        rm -f "/etc/systemd/system/$RENEW_UNIT.timer" "/etc/systemd/system/$RENEW_UNIT.service"
+      fi
+      systemctl disable --now "$APP_NAME-subscriptions.service" >/dev/null 2>&1
+      rm -f "$SUB_UNIT_FILE"
       systemctl daemon-reload
       mv -f "$pending/old-share" "$SHARE_FILE"
       mv -f "$pending/old-state" "$STATE_FILE"
@@ -1289,10 +1343,11 @@ subscribe() (
     warn "本次升级未完成，保留原节点和本地 YAML。"
   }
   trap rollback_subscription EXIT
-  public_firewall tls-alpn "$pending/rules"
-  issue_ip_443
+  if [[ "$SUB_PROVIDER" == lego ]]; then
+    public_firewall tls-alpn "$pending/rules"
+    issue_ip_443
+  fi
   SUB_ENABLED=1
-  SUB_PROVIDER=lego
   SUB_TOKEN="$(openssl rand -hex 24)"
   [[ "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ ]] || die "无法生成随机订阅密钥"
   touched=1
@@ -1300,16 +1355,42 @@ subscribe() (
   write_sub_unit
   systemctl daemon-reload
   systemctl enable --now "$APP_NAME-subscriptions.service"
-  subscription_probe || die "HTTPS 订阅自检失败"
-  write_renewal
+  subscription_probe || die "订阅自检失败"
+  if [[ "$SUB_PROVIDER" == lego ]]; then write_renewal; fi
   public_firewall subscription "$pending/rules"
   write_shares "$pending/share"
   mv -f "$pending/share" "$SHARE_FILE"
   save_state
-  cat "$pending/rules" >>"$APP_DIR/added-rules"
+  if [[ "$SUB_PROVIDER" == http ]]; then
+    mv -f "$pending/rules" "$APP_DIR/http-rules"
+  else
+    cat "$pending/rules" >>"$APP_DIR/added-rules"
+  fi
   trap - EXIT
   rm -rf -- "$pending"
   print_link
+)
+
+http_off() (
+  require_root
+  [[ -s "$STATE_FILE" && ! -L "$APP_DIR" ]] || die "尚未安装"
+  exec 9>"$APP_DIR/subscribe.lock"
+  flock -n 9 || die "另一条订阅命令正在执行"
+  load_state
+  [[ "$SUB_PROVIDER" == http && "$SUB_SCHEME" == http ]] || die "没有可关闭的 HTTP 明文订阅"
+  systemctl disable --now "$APP_NAME-subscriptions.service"
+  remove_firewall "$APP_DIR/http-rules"
+  rm -f "$SUB_UNIT_FILE" "$SUB_TOKEN_FILE" "$SUB_SERVER_FILE" "$APP_DIR/http-rules"
+  systemctl daemon-reload
+  SUB_ENABLED=0
+  SUB_PORT="${PRE_HTTP_PORT:-18081}"
+  SUB_PROVIDER=certbot
+  SUB_SCHEME=file
+  SUB_TOKEN=""
+  write_shares "$SHARE_FILE.new"
+  mv -f "$SHARE_FILE.new" "$SHARE_FILE"
+  save_state
+  ok "HTTP 订阅已关闭。原有节点和本地 YAML 已保留。"
 )
 
 show_config() {
@@ -1378,6 +1459,7 @@ uninstall_app() {
   systemctl disable --now "${APP_NAME}-hy2.service" >/dev/null 2>&1 || true
   systemctl disable --now "${APP_NAME}-subscriptions.service" >/dev/null 2>&1 || true
   remove_firewall
+  remove_firewall "$APP_DIR/http-rules"
   remove_direct_units
   rm -f "$UNIT_FILE"
   rm -f "$HY2_UNIT_FILE"
@@ -1409,6 +1491,7 @@ install_app() {
   local requested_clash_mixed_port="${CLASH_MIXED_PORT-}"
   load_state
   if [[ -s "$STATE_FILE" ]]; then
+    [[ "$SUB_PROVIDER" != http ]] || die "已开启 HTTP 订阅。查看链接用 link，关闭明文订阅用 http-off。"
     [[ "$SUB_PROVIDER" != lego ]] || die "已启用 443 验证。查看订阅请运行 bash $0 link，更新内核请用 update"
     [[ "$ACTION" != install-file || "$SUB_ENABLED" == 0 ]] || die "已有 HTTPS 订阅，不做降级。请直接下载 $SUB_DIR/clash-all.yaml"
     if [[ "$DIRECT_ACCESS" == any && "$access" != any || "$DIRECT_ACCESS" != any && "$access" != current ]]; then
@@ -1524,7 +1607,12 @@ Ubuntu 24.04 / 26.04，amd64 或 arm64，需要 systemd 和独立公网 IPv4。
   bash vps-dual-public.sh install-file any
   bash vps-dual-public.sh install-file current
 下载 /etc/vps-dual-public/subscriptions/clash-all.yaml 后导入 Clash Verge。
-开通在线订阅前，请阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后选择对应命令。
+可选的 HTTP 明文订阅仅提供综合配置，使用 TCP/18080。链路上的第三方可读取链接和节点密码或篡改配置。
+仅在接受明文传输风险时执行，已有 HTTPS 订阅不会被降级。更改本地 YAML 后重启订阅服务以更新内容。
+  bash vps-dual-public.sh subscribe-http --allow-http
+仅关闭 HTTP 明文订阅并保留节点。
+  bash vps-dual-public.sh http-off
+开通 HTTPS 订阅前，请阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后选择对应命令。
 已安装文件模式时，单独开通 HTTPS 订阅。TCP/443 用于验证和自动续签，默认 TCP/18081 提供订阅。
   bash vps-dual-public.sh subscribe --agree-tos
 仅验证并显示现有综合订阅链接。
@@ -1535,7 +1623,7 @@ Ubuntu 24.04 / 26.04，amd64 或 arm64，需要 systemd 和独立公网 IPv4。
 any 允许从任意网络凭密码使用 SOCKS5。current 限制为当前 SSH 来源公网 IPv4，换网后执行 allow-current。
 标准 SOCKS5 登录没有传输加密，请在可信网络使用。10 个端口默认共用 VPS 出口。
 Clash 在订阅页导入以 clash-all.yaml 开头的综合配置链接。无需 SSH 转发。IP 证书自动续签。
-云安全组需允许 TCP 14443、30852 到 30861 以及 UDP 18443。在线模式另需订阅端口及相应验证端口。
+云安全组需允许 TCP 14443、30852 到 30861 以及 UDP 18443。在线模式另需订阅端口，HTTPS 另需验证端口。
 首次安装可指定 SERVER_ADDR、REALITY_PORT、HY2_PORT、SUB_PORT、SOCKS_PORT 或 SOCKS_PORTS。
   SOCKS_PORT=32001 bash vps-dual-public.sh install any --agree-tos
   SOCKS_PORTS=30852,31020,32030,33040,34050,35060,36070,37080,38090,39100 bash vps-dual-public.sh install any --agree-tos
@@ -1545,7 +1633,8 @@ EOF
 }
 
 case "$ACTION" in
-  subscribe|link) subscribe "${2:-}" ;;
+  subscribe|subscribe-http|link) subscribe "${2:-}" ;;
+  http-off) http_off ;;
   install|install-file) install_app "${2:-}" "${3:-}" ;;
   allow-current) replace_source ;;
   show)      show_config ;;
