@@ -25,6 +25,8 @@ readonly SUB_TOKEN_FILE="${APP_DIR}/subscription.token"
 readonly ACME_DIR="${APP_DIR}/acme"
 readonly CERTBOT="${ACME_DIR}/venv/bin/certbot"
 readonly IP_TLS="${ACME_DIR}/config/live/subscription"
+readonly LEGO_TLS="${ACME_DIR}/lego/certificates/subscription"
+SUB_PROVIDER=certbot
 readonly RENEW_UNIT="${APP_NAME}-renew"
 readonly GUARD_UNIT="${APP_NAME}-source"
 SOCKS_BIND=""
@@ -131,6 +133,7 @@ save_state() {
     printf 'SUB_ENABLED=%q\n' "$SUB_ENABLED"
     printf 'SUB_SCHEME=%q\n' "$SUB_SCHEME"
     printf 'SUB_HOST=%q\n' "$SUB_HOST"
+    printf 'SUB_PROVIDER=%q\n' "$SUB_PROVIDER"
   } >"${STATE_FILE}.new"
   mv -f "${STATE_FILE}.new" "$STATE_FILE"
   chmod 600 "$STATE_FILE"
@@ -147,6 +150,12 @@ detect_server_addr() {
 install_binary() (
   local name="$1" dest="$APP_DIR/bin/$1" work url digest
   case "$name:$(uname -m)" in
+    lego:x86_64|lego:amd64)
+      url="https://github.com/go-acme/lego/releases/download/v5.10.3/lego_v5.10.3_linux_amd64.tar.gz"
+      digest="7cc659e72831edb002a772269b8c23eddb258f620ab2b3406bda52ea3223aa24" ;;
+    lego:aarch64|lego:arm64)
+      url="https://github.com/go-acme/lego/releases/download/v5.10.3/lego_v5.10.3_linux_arm64.tar.gz"
+      digest="0332bfe7917da3799c1d0e0cba9e4720bdcb757cd7bd2d25495580079be42999" ;;
     xray:x86_64|xray:amd64)
       url="https://github.com/XTLS/Xray-core/releases/download/v26.6.27/Xray-linux-64.zip"
       digest="b3e5902d06d6282fe53cfa2fc426058b9aeaa429b2c812e20887cd47f26d08bf" ;;
@@ -169,11 +178,17 @@ install_binary() (
   printf '%s  %s\n' "$digest" "$work/download" | sha256sum -c - >/dev/null || die "$name SHA-256 校验失败"
   if [[ "$name" == xray ]]; then
     unzip -p "$work/download" xray >"$work/core"
+  elif [[ "$name" == lego ]]; then
+    tar -xOzf "$work/download" lego >"$work/core"
   else
     mv "$work/download" "$work/core"
   fi
   chmod 700 "$work/core"
-  "$work/core" version >/dev/null
+  if [[ "$name" == lego ]]; then
+    "$work/core" --version >/dev/null
+  else
+    "$work/core" version >/dev/null
+  fi
   mv -f "$work/core" "$dest"
 )
 
@@ -633,7 +648,7 @@ EOF
 }
 
 write_subscription_files() {
-  render_profiles "$SUB_DIR"
+  if [[ "${1:-}" != existing ]]; then render_profiles "$SUB_DIR"; fi
   [[ "$SUB_ENABLED" == 1 ]] || return 0
 
   SUB_TOKEN="${SUB_TOKEN:-$(openssl rand -hex 24)}"
@@ -735,7 +750,7 @@ for i in range(20):
 for name in ("clash-all.yaml", "clash-tcp.yaml", "clash-hy2.yaml"):
     conn = http.client.HTTPSConnection(target, int(port), timeout=5, context=context)
     try:
-        conn.request("GET", "/" + token + "/" + name + "?vps=" + target)
+        conn.request("GET", "/" + token + "/" + name)
         response = conn.getresponse()
         if response.status != 200 or response.read() != (Path(root) / name).read_bytes():
             sys.exit("订阅内容校验失败：" + name)
@@ -753,7 +768,7 @@ PY
 }
 
 write_unit() {
-  local python_bin sub_exec tcp_was_active=0 hy2_was_active=0
+  local tcp_was_active=0 hy2_was_active=0
   systemctl is-active --quiet "${APP_NAME}.service" && tcp_was_active=1
   systemctl is-active --quiet "${APP_NAME}-hy2.service" && hy2_was_active=1
   cat >"$UNIT_FILE" <<EOF
@@ -815,10 +830,20 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 [Install]
 WantedBy=multi-user.target
 EOF
+  write_sub_unit
+  start_units "$tcp_was_active" "$hy2_was_active"
+}
+
+write_sub_unit() {
+  local python_bin sub_exec
   if [[ "$SUB_ENABLED" == 1 ]]; then
     python_bin="$(command -v python3)"
     sub_exec="${python_bin} ${SUB_SERVER_FILE} ${SUB_DIR} ${SUB_TOKEN_FILE} ${SUB_PORT}"
-    sub_exec+=" ${IP_TLS}/fullchain.pem ${IP_TLS}/privkey.pem ${SERVER_ADDR}"
+    if [[ "$SUB_PROVIDER" == lego ]]; then
+      sub_exec+=" ${LEGO_TLS}.crt ${LEGO_TLS}.key ${SERVER_ADDR}"
+    else
+      sub_exec+=" ${IP_TLS}/fullchain.pem ${IP_TLS}/privkey.pem ${SERVER_ADDR}"
+    fi
     cat >"$SUB_UNIT_FILE" <<EOF
 [Unit]
 Description=Token-protected Clash subscription server for ${APP_NAME}
@@ -850,6 +875,10 @@ EOF
     systemctl disable --now "${APP_NAME}-subscriptions.service" >/dev/null 2>&1 || true
     rm -f "$SUB_UNIT_FILE"
   fi
+}
+
+start_units() {
+  local tcp_was_active="$1" hy2_was_active="$2"
   systemctl daemon-reload
   systemctl enable --now "${APP_NAME}.service"
   if (( tcp_was_active )); then
@@ -992,6 +1021,12 @@ issue_subscription_certificate() {
 }
 
 write_renewal() {
+  local renew_exec
+  if [[ "$SUB_PROVIDER" == lego ]]; then
+    renew_exec="$ACME_DIR/issue-ip --deploy-hook $ACME_DIR/reload-subscription"
+  else
+    renew_exec="$CERTBOT renew --non-interactive --no-random-sleep-on-renew --cert-name subscription --config-dir $ACME_DIR/config --work-dir $ACME_DIR/work --logs-dir $ACME_DIR/logs --deploy-hook \"/usr/bin/systemctl try-restart $APP_NAME-subscriptions.service\""
+  fi
   cat >"/etc/systemd/system/$RENEW_UNIT.service" <<EOF
 [Unit]
 Description=Renew the $APP_NAME subscription IP certificate
@@ -1000,7 +1035,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=$CERTBOT renew --non-interactive --no-random-sleep-on-renew --cert-name subscription --config-dir $ACME_DIR/config --work-dir $ACME_DIR/work --logs-dir $ACME_DIR/logs --deploy-hook "/usr/bin/systemctl try-restart $APP_NAME-subscriptions.service"
+ExecStart=$renew_exec
 EOF
   cat >"/etc/systemd/system/$RENEW_UNIT.timer" <<EOF
 [Unit]
@@ -1027,9 +1062,13 @@ remove_direct_units() {
 
 # Only add rules to a firewall which the administrator already uses.
 public_firewall() {
-  local port key mode=""
+  local port key mode="" record="${2:-$APP_DIR/added-rules}"
   local -a ports=(80)
-  if [[ "$1" == services ]]; then
+  if [[ "$1" == tls-alpn ]]; then
+    ports=(443)
+  elif [[ "$1" == subscription ]]; then
+    ports=("$SUB_PORT")
+  elif [[ "$1" == services ]]; then
     ports=("$REALITY_PORT")
     if [[ "$SUB_ENABLED" == 1 ]]; then ports+=("$SUB_PORT"); fi
     if [[ "$SOCKS_ENABLED" == 1 ]]; then ports+=("${ADS_PORTS[@]}"); fi
@@ -1040,7 +1079,11 @@ public_firewall() {
     mode=firewalld
   fi
   if [[ -z "$mode" ]]; then
-    warn "请检查云安全组 TCP/${ports[*]} 和 UDP/$HY2_PORT"
+    if [[ "$1" == services ]]; then
+      warn "请检查云安全组 TCP/${ports[*]} 和 UDP/$HY2_PORT"
+    else
+      warn "请确认云安全组已允许 TCP/${ports[*]} 入站"
+    fi
     return 0
   fi
   local -a rules=()
@@ -1050,18 +1093,19 @@ public_firewall() {
     if [[ "$mode" == ufw ]]; then
       if ! LC_ALL=C ufw status | awk -v p="$key" '$1==p && $2=="ALLOW" && $3=="Anywhere" {found=1} END{exit !found}'; then
         ufw allow "$key" comment "$APP_NAME" >/dev/null
-        printf 'ufw %s\n' "$key" >>"$APP_DIR/added-rules"
+        printf 'ufw %s\n' "$key" >>"$record"
       fi
     elif ! firewall-cmd --permanent --query-port="$key" >/dev/null; then
       firewall-cmd --permanent --add-port="$key" >/dev/null
       firewall-cmd --add-port="$key" >/dev/null
-      printf 'firewalld %s\n' "$key" >>"$APP_DIR/added-rules"
+      printf 'firewalld %s\n' "$key" >>"$record"
     fi
   done
 }
 
 remove_firewall() {
-  [[ -r "$APP_DIR/added-rules" ]] || return 0
+  local record="${1:-$APP_DIR/added-rules}"
+  [[ -r "$record" ]] || return 0
   local manager key
   while read -r manager key; do
     [[ "$key" =~ ^[0-9]+/(tcp|udp)$ ]] || continue
@@ -1073,7 +1117,7 @@ remove_firewall() {
       firewall-cmd --permanent --remove-port="$key" >/dev/null || true
       firewall-cmd --remove-port="$key" >/dev/null || true
     fi
-  done <"$APP_DIR/added-rules"
+  done <"$record"
 }
 
 uri_host() {
@@ -1146,7 +1190,7 @@ EOF
 Clash/Mihomo 订阅  ${SERVER_ADDR}
 TCP：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-tcp.yaml?vps=${SERVER_ADDR}
 HY2：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-hy2.yaml?vps=${SERVER_ADDR}
-自动选择+故障切换：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-all.yaml?vps=${SERVER_ADDR}
+自动选择+故障切换：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-all.yaml
 EOF
   fi
   if [[ "$SOCKS_ENABLED" == 1 ]]; then
@@ -1160,6 +1204,113 @@ EOF
   fi
   chmod 600 "$out"
 }
+
+# The initial issuance and the renewal timer use identical TLS-ALPN-01 settings.
+issue_ip_443() {
+  mkdir -p "$ACME_DIR/lego"
+  chmod 700 "$ACME_DIR" "$ACME_DIR/lego"
+  cat >"$ACME_DIR/issue-ip" <<EOF
+#!/bin/sh
+set -eu
+umask 077
+exec "$APP_DIR/bin/lego" run --accept-tos --path "$ACME_DIR/lego" --cert.name subscription --domains "$SERVER_ADDR" --profile shortlived --tls --tls.address "$SERVER_ADDR:443" "\$@"
+EOF
+  cat >"$ACME_DIR/reload-subscription" <<EOF
+#!/bin/sh
+exec /usr/bin/systemctl try-restart "$APP_NAME-subscriptions.service"
+EOF
+  chmod 700 "$ACME_DIR/issue-ip" "$ACME_DIR/reload-subscription"
+  info "通过 TCP/443 验证 $SERVER_ADDR 并申请 Let's Encrypt 证书"
+  "$ACME_DIR/issue-ip" ||
+    die "证书申请未成功。若提示超时，请确认服务商允许公网 TCP/443 入站，修复后重新执行升级命令。"
+  [[ -s "$LEGO_TLS.key" && -s "$LEGO_TLS.crt" ]] &&
+    openssl verify -verify_ip "$SERVER_ADDR" -untrusted "$LEGO_TLS.crt" "$LEGO_TLS.crt" >/dev/null ||
+    die "HTTPS 证书链或公网 IP 校验失败"
+}
+
+print_link() {
+  [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" == https && "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ &&
+     "$SUB_TOKEN" == "$(<"$SUB_TOKEN_FILE")" ]] || die "在线订阅未启用或密钥不匹配"
+  printf '\nClash 综合订阅链接（请妥善保存，请勿公开）\nhttps://%s:%s/%s/clash-all.yaml\n' \
+    "$SERVER_ADDR" "$SUB_PORT" "$SUB_TOKEN"
+}
+
+# Promote a file-only installation without re-rendering profiles or restarting either proxy.
+subscribe() (
+  require_root
+  [[ -s "$STATE_FILE" && ! -L "$APP_DIR" ]] || die "没有找到 vps-dual-public 的安装状态"
+  check_platform
+  need_cmd flock
+  exec 9>"$APP_DIR/subscribe.lock"
+  flock -n 9 || die "另一条订阅升级命令正在执行"
+  load_state
+  check_address
+  valid_port "$SUB_PORT" || die "订阅端口无效"
+  if [[ "$SUB_ENABLED" == 1 ]]; then
+    subscription_probe || die "已有在线订阅，但 HTTPS 自检未通过。请检查订阅服务和证书。"
+    print_link
+    exit 0
+  fi
+  [[ "$ACTION" == subscribe && "${1:-}" == --agree-tos ]] ||
+    die "当前为本地文件模式。如同意 https://letsencrypt.org/repository/ 的订户协议，运行 bash $0 subscribe --agree-tos"
+  [[ "$SUB_ENABLED" == 0 && "$SUB_SCHEME" == file ]] || die "无法识别现有订阅状态"
+  local name port pending touched=0
+  for name in clash-tcp.yaml clash-hy2.yaml clash-all.yaml; do
+    [[ -s "$SUB_DIR/$name" && ! -L "$SUB_DIR/$name" ]] || die "缺少本地配置文件 $name 或文件为符号链接"
+  done
+  [[ "$SUB_PORT" != 443 ]] || die "订阅端口不能与证书验证端口 443 重复"
+  for port in "$REALITY_PORT" "${ADS_PORTS[@]}"; do
+    [[ "$port" != 443 && "$port" != "$SUB_PORT" ]] || die "端口 $port 与已有节点冲突"
+  done
+  local rows
+  for port in 443 "$SUB_PORT"; do
+    rows="$(ss -H -lnt "sport = :$port")" || die "无法检查 TCP/$port"
+    [[ -z "$rows" ]] || die "TCP/$port 已被占用。已停止升级，未关闭任何现有服务。"
+  done
+  need_cmd tar
+  need_cmd sha256sum
+  install_binary lego
+  pending="$(mktemp -d "$APP_DIR/subscribe.XXXXXXXX")"
+  touch "$pending/rules"
+  cp "$SHARE_FILE" "$pending/old-share"
+  cp "$STATE_FILE" "$pending/old-state"
+  rollback_subscription() {
+    set +e
+    if (( touched )); then
+      systemctl disable --now "$RENEW_UNIT.timer" "$APP_NAME-subscriptions.service" >/dev/null 2>&1
+      rm -f "$SUB_UNIT_FILE" "/etc/systemd/system/$RENEW_UNIT.timer" "/etc/systemd/system/$RENEW_UNIT.service"
+      systemctl daemon-reload
+      mv -f "$pending/old-share" "$SHARE_FILE"
+      mv -f "$pending/old-state" "$STATE_FILE"
+      rm -f "$SUB_TOKEN_FILE" "$SUB_SERVER_FILE"
+    fi
+    remove_firewall "$pending/rules"
+    rm -rf -- "$pending"
+    warn "本次升级未完成，保留原节点和本地 YAML。"
+  }
+  trap rollback_subscription EXIT
+  public_firewall tls-alpn "$pending/rules"
+  issue_ip_443
+  SUB_ENABLED=1
+  SUB_PROVIDER=lego
+  SUB_TOKEN="$(openssl rand -hex 24)"
+  [[ "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ ]] || die "无法生成随机订阅密钥"
+  touched=1
+  write_subscription_files existing
+  write_sub_unit
+  systemctl daemon-reload
+  systemctl enable --now "$APP_NAME-subscriptions.service"
+  subscription_probe || die "HTTPS 订阅自检失败"
+  write_renewal
+  public_firewall subscription "$pending/rules"
+  write_shares "$pending/share"
+  mv -f "$pending/share" "$SHARE_FILE"
+  save_state
+  cat "$pending/rules" >>"$APP_DIR/added-rules"
+  trap - EXIT
+  rm -rf -- "$pending"
+  print_link
+)
 
 show_config() {
   require_root
@@ -1258,6 +1409,7 @@ install_app() {
   local requested_clash_mixed_port="${CLASH_MIXED_PORT-}"
   load_state
   if [[ -s "$STATE_FILE" ]]; then
+    [[ "$SUB_PROVIDER" != lego ]] || die "已启用 443 验证。查看订阅请运行 bash $0 link，更新内核请用 update"
     [[ "$ACTION" != install-file || "$SUB_ENABLED" == 0 ]] || die "已有 HTTPS 订阅，不做降级。请直接下载 $SUB_DIR/clash-all.yaml"
     if [[ "$DIRECT_ACCESS" == any && "$access" != any || "$DIRECT_ACCESS" != any && "$access" != current ]]; then
       die "重跑安装须保留原来的访问范围，已停止避免误开放"
@@ -1372,14 +1524,18 @@ Ubuntu 24.04 / 26.04，amd64 或 arm64，需要 systemd 和独立公网 IPv4。
   bash vps-dual-public.sh install-file any
   bash vps-dual-public.sh install-file current
 下载 /etc/vps-dual-public/subscriptions/clash-all.yaml 后导入 Clash Verge。
-在线订阅模式还需要公网可达的 TCP/80。可以从文件模式升级，保留原节点及密码。
-安装前阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后选择一条命令。
+开通在线订阅前，请阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后选择对应命令。
+已安装文件模式时，单独开通 HTTPS 订阅。TCP/443 用于验证和自动续签，默认 TCP/18081 提供订阅。
+  bash vps-dual-public.sh subscribe --agree-tos
+仅验证并显示现有综合订阅链接。
+  bash vps-dual-public.sh link
+直接安装带在线订阅的版本使用 TCP/80 验证和续签。
   bash vps-dual-public.sh install any --agree-tos
   bash vps-dual-public.sh install current --agree-tos
 any 允许从任意网络凭密码使用 SOCKS5。current 限制为当前 SSH 来源公网 IPv4，换网后执行 allow-current。
 标准 SOCKS5 登录没有传输加密，请在可信网络使用。10 个端口默认共用 VPS 出口。
 Clash 在订阅页导入以 clash-all.yaml 开头的综合配置链接。无需 SSH 转发。IP 证书自动续签。
-云安全组需允许 TCP 14443、30852 到 30861 以及 UDP 18443。仅在线模式额外需要 TCP 80、18081。
+云安全组需允许 TCP 14443、30852 到 30861 以及 UDP 18443。在线模式另需订阅端口及相应验证端口。
 首次安装可指定 SERVER_ADDR、REALITY_PORT、HY2_PORT、SUB_PORT、SOCKS_PORT 或 SOCKS_PORTS。
   SOCKS_PORT=32001 bash vps-dual-public.sh install any --agree-tos
   SOCKS_PORTS=30852,31020,32030,33040,34050,35060,36070,37080,38090,39100 bash vps-dual-public.sh install any --agree-tos
@@ -1389,6 +1545,7 @@ EOF
 }
 
 case "$ACTION" in
+  subscribe|link) subscribe "${2:-}" ;;
   install|install-file) install_app "${2:-}" "${3:-}" ;;
   allow-current) replace_source ;;
   show)      show_config ;;
