@@ -661,7 +661,7 @@ write_subscription_files() {
   else
     SUB_SCHEME=https
   fi
-  SUB_HOST="$SERVER_ADDR"
+  if [[ "$SUB_PROVIDER" != cloudflare ]]; then SUB_HOST="$SERVER_ADDR"; fi
   printf '%s' "$SUB_TOKEN" >"$SUB_TOKEN_FILE"
   chmod 600 "$SUB_TOKEN_FILE"
   cat >"$SUB_SERVER_FILE" <<'PY'
@@ -737,7 +737,7 @@ PY
 
 subscription_probe() {
   [[ "${SUB_ENABLED:-0}" == 1 ]] || return 0
-  python3 - "$SUB_DIR" "$SUB_TOKEN_FILE" "$SUB_PORT" "$SERVER_ADDR" "$SUB_SCHEME" <<'PY'
+  python3 - "$SUB_DIR" "$SUB_TOKEN_FILE" "$SUB_PORT" "$SERVER_ADDR" "$SUB_SCHEME" "$SUB_HOST" <<'PY'
 import http.client
 from pathlib import Path
 import socket
@@ -745,7 +745,7 @@ import ssl
 import sys
 import time
 
-root, token_file, port, target, scheme = sys.argv[1:]
+root, token_file, port, target, scheme, hostname = sys.argv[1:]
 token = Path(token_file).read_text(encoding="ascii").strip()
 if scheme == "http":
     names = ("clash-all.yaml",)
@@ -755,7 +755,11 @@ elif scheme == "https":
     names = ("clash-all.yaml", "clash-tcp.yaml", "clash-hy2.yaml")
     context = ssl.create_default_context()
     def connect():
-        return http.client.HTTPSConnection(target, int(port), timeout=5, context=context)
+        # Connect to this machine even before DNS caches expire. Send SNI and check the certificate.
+        conn = http.client.HTTPSConnection(hostname, int(port), timeout=5, context=context)
+        sock = socket.create_connection((target, int(port)), timeout=5)
+        conn.sock = context.wrap_socket(sock, server_hostname=hostname)
+        return conn
 else:
     sys.exit("无效的订阅类型")
 for i in range(20):
@@ -858,8 +862,8 @@ write_sub_unit() {
   if [[ "$SUB_ENABLED" == 1 ]]; then
     python_bin="$(command -v python3)"
     sub_exec="${python_bin} ${SUB_SERVER_FILE} ${SUB_DIR} ${SUB_TOKEN_FILE} ${SUB_PORT}"
-    if [[ "$SUB_PROVIDER" == http ]]; then
-      # Only the server code, one profile and its token are available to this unprivileged process.
+    if [[ "$SUB_PROVIDER" == http || "$SUB_PROVIDER" == cloudflare ]]; then
+      # Never grant the subscription process access to the DNS API token or the ACME account.
       identity="DynamicUser=yes
 CapabilityBoundingSet=
 LimitNOFILE=256
@@ -867,7 +871,17 @@ TasksMax=64
 LoadCredential=serve.py:$SUB_SERVER_FILE
 LoadCredential=token:$SUB_TOKEN_FILE
 LoadCredential=clash-all.yaml:$SUB_DIR/clash-all.yaml"
-      sub_exec="$python_bin -I -B %d/serve.py %d %d/token $SUB_PORT --http $SERVER_ADDR"
+      sub_exec="$python_bin -I -B %d/serve.py %d %d/token $SUB_PORT"
+      if [[ "$SUB_PROVIDER" == cloudflare ]]; then
+        identity+="
+LoadCredential=clash-tcp.yaml:$SUB_DIR/clash-tcp.yaml
+LoadCredential=clash-hy2.yaml:$SUB_DIR/clash-hy2.yaml
+LoadCredential=fullchain.pem:$ACME_DIR/dns/certificates/$SUB_HOST.crt
+LoadCredential=private.pem:$ACME_DIR/dns/certificates/$SUB_HOST.key"
+        sub_exec+=" %d/fullchain.pem %d/private.pem $SERVER_ADDR"
+      else
+        sub_exec+=" --http $SERVER_ADDR"
+      fi
     elif [[ "$SUB_PROVIDER" == lego ]]; then
       sub_exec+=" ${LEGO_TLS}.crt ${LEGO_TLS}.key ${SERVER_ADDR}"
     else
@@ -1053,12 +1067,14 @@ write_renewal() {
   local renew_exec
   if [[ "$SUB_PROVIDER" == lego ]]; then
     renew_exec="$ACME_DIR/issue-ip --deploy-hook $ACME_DIR/reload-subscription"
+  elif [[ "$SUB_PROVIDER" == cloudflare ]]; then
+    renew_exec="$ACME_DIR/issue-dns --deploy-hook $ACME_DIR/reload-subscription"
   else
     renew_exec="$CERTBOT renew --non-interactive --no-random-sleep-on-renew --cert-name subscription --config-dir $ACME_DIR/config --work-dir $ACME_DIR/work --logs-dir $ACME_DIR/logs --deploy-hook \"/usr/bin/systemctl try-restart $APP_NAME-subscriptions.service\""
   fi
   cat >"/etc/systemd/system/$RENEW_UNIT.service" <<EOF
 [Unit]
-Description=Renew the $APP_NAME subscription IP certificate
+Description=Renew the $APP_NAME subscription certificate
 Wants=network-online.target
 After=network-online.target
 [Service]
@@ -1068,7 +1084,7 @@ ExecStart=$renew_exec
 EOF
   cat >"/etc/systemd/system/$RENEW_UNIT.timer" <<EOF
 [Unit]
-Description=Check $APP_NAME short-lived IP certificate every 12 hours
+Description=Check $APP_NAME subscription certificate every 12 hours
 [Timer]
 OnCalendar=*-*-* 00,12:00:00
 RandomizedDelaySec=1800
@@ -1260,11 +1276,113 @@ EOF
     die "HTTPS 证书链或公网 IP 校验失败"
 }
 
+# Use Cloudflare DNS only for the fixed subdomain. The script never edits existing records.
+subscription_dns() {
+  python3 - "$1" "$2" "$SUB_HOST" "$SERVER_ADDR" <<'PY'
+from pathlib import Path
+import http.client
+import json
+import re
+import sys
+import urllib.parse
+
+mode, temp, host, address = sys.argv[1:]
+folder = Path(temp)
+marker = folder / "new-dns"
+auth = (folder / "cloudflare.token").read_text(encoding="ascii").strip()
+
+def api(method, path, data=None):
+    conn = http.client.HTTPSConnection("api.cloudflare.com", timeout=20)
+    try:
+        headers = {"Authorization": "Bearer " + auth, "Content-Type": "application/json"}
+        conn.request(method, "/client/v4" + path, json.dumps(data) if data else None, headers)
+        response = conn.getresponse()
+        reply = json.loads(response.read())
+        if not 200 <= response.status < 300 or reply.get("success") is not True:
+            sys.exit("Cloudflare 请求失败，检查该域名的 Zone Read 和 DNS Edit 权限，HTTP %d" % response.status)
+        return reply["result"]
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        sys.exit("Cloudflare 接口暂时不可用，请检查网络或重试")
+    finally:
+        conn.close()
+
+def match(row):
+    return (row.get("name") == host and row.get("type") == "A"
+            and row.get("content") == address and row.get("proxied") is False)
+
+if mode == "undo":
+    path = marker.read_text(encoding="ascii")
+    if not re.fullmatch(r"/zones/[a-f0-9]{32}/dns_records/[a-f0-9]{32}", path):
+        sys.exit("记录 ID 无效，未自动清理")
+    if not match(api("GET", path)):
+        sys.exit("记录已更改，未自动清理")
+    api("DELETE", path)
+else:
+    zone = host[4:]
+    zones = api("GET", "/zones?" + urllib.parse.urlencode({"name": zone}))
+    active = [z for z in zones if z.get("name") == zone and z.get("status") == "active"]
+    if len(active) != 1:
+        sys.exit("请确认输入的是 Cloudflare 中状态为 Active 的根域名，且令牌仅授权该域名")
+    path = "/zones/" + active[0]["id"] + "/dns_records"
+    rows = api("GET", path + "?" + urllib.parse.urlencode({"name": host, "per_page": 100}))
+    if rows and (len(rows) != 1 or not match(rows[0])):
+        sys.exit(host + " 已有其他解析或开启了代理，未覆盖原记录")
+    if mode == "create" and not rows:
+        row = api("POST", path, {"name": host, "type": "A", "content": address, "ttl": 300, "proxied": False})
+        marker.write_text(path + "/" + row["id"], encoding="ascii")
+        if not match(row):
+            sys.exit("Cloudflare DNS 记录检查失败")
+PY
+}
+
+issue_dns_certificate() {
+  local work="$1" zone token cert
+  set +x
+  info "请输入 Cloudflare 中已生效的根域名。脚本将为 sub 子域名申请证书并添加仅 DNS 的 A 记录。"
+  read -r -p "根域名（例如 12345678.xyz）> " zone || die "未输入域名"
+  zone="${zone%$'\r'}"
+  zone="${zone,,}"
+  zone="${zone%.}"
+  [[ "${#zone}" -le 249 && "$zone" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$ ]] ||
+    die "域名格式无效，请去掉 https://、端口和路径"
+  SUB_HOST="sub.$zone"
+  info "为 $SUB_HOST 申请证书。使用仅限 $zone 的 Zone Read 和 DNS Edit 令牌，保存在 VPS 供自动续签。"
+  read -r -s -p "Cloudflare API Token（粘贴后回车，不回显）> " token || die "未输入令牌"
+  token="${token%$'\r'}"
+  printf '\n'
+  [[ "${#token}" -ge 16 && "${#token}" -le 256 && "$token" =~ ^[a-zA-Z0-9._-]+$ ]] || die "令牌格式无效，请使用 API Token"
+  printf '%s' "$token" >"$work/cloudflare.token"
+  unset token
+  subscription_dns check "$work"
+  mkdir -p "$ACME_DIR/dns"
+  chmod 700 "$ACME_DIR" "$ACME_DIR/dns"
+  cat >"$work/issue-dns" <<EOF
+#!/bin/sh
+set -eu
+umask 077
+unset CLOUDFLARE_EMAIL CLOUDFLARE_API_KEY CLOUDFLARE_DNS_API_TOKEN CLOUDFLARE_ZONE_API_TOKEN CF_API_EMAIL CF_API_KEY CF_DNS_API_TOKEN CF_ZONE_API_TOKEN CLOUDFLARE_BASE_URL CLOUDFLARE_BASE_URL_FILE
+export CLOUDFLARE_DNS_API_TOKEN_FILE="\$(dirname "\$0")/cloudflare.token"
+exec "$APP_DIR/bin/lego" run --accept-tos --path "$ACME_DIR/dns" --cert.name "$SUB_HOST" --domains "$SUB_HOST" --dns cloudflare "\$@"
+EOF
+  cat >"$work/reload-subscription" <<EOF
+#!/bin/sh
+exec /usr/bin/systemctl try-restart "$APP_NAME-subscriptions.service"
+EOF
+  chmod 700 "$work/issue-dns" "$work/reload-subscription"
+  info "通过 DNS 验证 $SUB_HOST，等待证书签发"
+  "$work/issue-dns" || die "证书申请未完成，请检查域名是否已生效及令牌权限"
+  cert="$ACME_DIR/dns/certificates/$SUB_HOST"
+  [[ -s "$cert.key" && -s "$cert.crt" ]] &&
+    openssl verify -verify_hostname "$SUB_HOST" -untrusted "$cert.crt" "$cert.crt" >/dev/null ||
+    die "订阅证书链或域名校验失败"
+  subscription_dns create "$work"
+}
+
 print_link() {
   [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" =~ ^https?$ && "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ &&
      "$SUB_TOKEN" == "$(<"$SUB_TOKEN_FILE")" ]] || die "在线订阅未启用或密钥不匹配"
   printf '\nClash 综合订阅链接（请妥善保存，请勿公开）\n%s://%s:%s/%s/clash-all.yaml\n' \
-    "$SUB_SCHEME" "$SERVER_ADDR" "$SUB_PORT" "$SUB_TOKEN"
+    "$SUB_SCHEME" "$SUB_HOST" "$SUB_PORT" "$SUB_TOKEN"
 }
 
 # Promote a file-only installation without re-rendering profiles or restarting either proxy.
@@ -1278,7 +1396,13 @@ subscribe() (
   load_state
   check_address
   valid_port "$SUB_PORT" || die "订阅端口无效"
-  if [[ "$SUB_ENABLED" == 1 ]]; then
+  local migrating=0 was_active=0
+  if [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" == http && "$ACTION" == subscribe-dns ]]; then
+    [[ "$SUB_PROVIDER" == http && -s "$SUB_UNIT_FILE" && -s "$SUB_TOKEN_FILE" && -s "$SUB_SERVER_FILE" ]] ||
+      die "无法确认现有 HTTP 订阅的配置，未作变更"
+    migrating=1
+    if systemctl is-active --quiet "$APP_NAME-subscriptions.service"; then was_active=1; fi
+  elif [[ "$SUB_ENABLED" == 1 ]]; then
     if [[ "$SUB_SCHEME" == http ]]; then
       warn "已有 HTTP 明文订阅。传输中的链接和节点凭据可被读取或篡改。"
       [[ "$ACTION" != subscribe ]] || die "请先用 http-off 关闭明文订阅，再启用 HTTPS"
@@ -1287,10 +1411,15 @@ subscribe() (
     print_link
     exit 0
   fi
-  [[ "$SUB_ENABLED" == 0 && "$SUB_SCHEME" == file ]] || die "无法识别现有订阅状态"
+  [[ "$migrating" == 1 || ( "$SUB_ENABLED" == 0 && "$SUB_SCHEME" == file ) ]] || die "无法识别现有订阅状态"
   local name port pending touched=0
   local -a ports profiles
-  if [[ "$ACTION" == subscribe-http ]]; then
+  if [[ "$ACTION" == subscribe-dns ]]; then
+    [[ "${1:-}" == --agree-tos ]] || die "同意 https://letsencrypt.org/repository/ 的订户协议后添加 --agree-tos"
+    SUB_PROVIDER=cloudflare
+    ports=("$SUB_PORT")
+    profiles=(clash-tcp.yaml clash-hy2.yaml clash-all.yaml)
+  elif [[ "$ACTION" == subscribe-http ]]; then
     warn "HTTP 明文传输，链路上的第三方可能读取订阅链接、节点凭据或篡改配置。"
     [[ "${1:-}" == --allow-http ]] || die "只有明确接受此风险才可添加 --allow-http"
     PRE_HTTP_PORT="$SUB_PORT"
@@ -1312,10 +1441,14 @@ subscribe() (
   local rows
   for port in "${ports[@]}"; do
     [[ "$REALITY_PORT" != "$port" && ",$SOCKS_PORTS," != *",$port,"* ]] || die "端口 $port 与已有节点冲突"
+    if (( migrating )); then
+      check_listener t "$port" "$APP_NAME-subscriptions.service"
+      continue
+    fi
     rows="$(ss -H -lnt "sport = :$port")" || die "无法检查 TCP/$port"
     [[ -z "$rows" ]] || die "TCP/$port 已被占用。已停止升级，未关闭任何现有服务。"
   done
-  if [[ "$SUB_PROVIDER" == lego ]]; then
+  if [[ "$SUB_PROVIDER" == lego || "$SUB_PROVIDER" == cloudflare ]]; then
     need_cmd tar
     need_cmd sha256sum
     install_binary lego
@@ -1324,11 +1457,17 @@ subscribe() (
   touch "$pending/rules"
   cp "$SHARE_FILE" "$pending/old-share"
   cp "$STATE_FILE" "$pending/old-state"
+  if (( migrating )); then
+    cp -p "$SUB_UNIT_FILE" "$pending/old-unit"
+    cp -p "$SUB_SERVER_FILE" "$pending/old-server"
+    cp -p "$SUB_TOKEN_FILE" "$pending/old-token"
+  fi
   rollback_subscription() {
     set +e
     if (( touched )); then
-      if [[ "$SUB_PROVIDER" == lego ]]; then
+      if [[ "$SUB_PROVIDER" == lego || "$SUB_PROVIDER" == cloudflare ]]; then
         systemctl disable --now "$RENEW_UNIT.timer" >/dev/null 2>&1
+        systemctl stop "$RENEW_UNIT.service" >/dev/null 2>&1
         rm -f "/etc/systemd/system/$RENEW_UNIT.timer" "/etc/systemd/system/$RENEW_UNIT.service"
       fi
       systemctl disable --now "$APP_NAME-subscriptions.service" >/dev/null 2>&1
@@ -1336,7 +1475,22 @@ subscribe() (
       systemctl daemon-reload
       mv -f "$pending/old-share" "$SHARE_FILE"
       mv -f "$pending/old-state" "$STATE_FILE"
-      rm -f "$SUB_TOKEN_FILE" "$SUB_SERVER_FILE"
+      if (( migrating )); then
+        mv -f "$pending/old-token" "$SUB_TOKEN_FILE"
+        mv -f "$pending/old-server" "$SUB_SERVER_FILE"
+        mv -f "$pending/old-unit" "$SUB_UNIT_FILE"
+        systemctl daemon-reload
+        systemctl enable "$APP_NAME-subscriptions.service"
+        if (( was_active )); then systemctl start "$APP_NAME-subscriptions.service"; fi
+      else
+        rm -f "$SUB_TOKEN_FILE" "$SUB_SERVER_FILE"
+      fi
+    fi
+    if [[ "$SUB_PROVIDER" == cloudflare ]]; then
+      if [[ -s "$pending/new-dns" ]]; then
+        subscription_dns undo "$pending" || warn "请手动检查新建的 $SUB_HOST 记录"
+      fi
+      if (( touched )); then rm -f "$ACME_DIR/cloudflare.token" "$ACME_DIR/issue-dns"; fi
     fi
     remove_firewall "$pending/rules"
     rm -rf -- "$pending"
@@ -1346,17 +1500,25 @@ subscribe() (
   if [[ "$SUB_PROVIDER" == lego ]]; then
     public_firewall tls-alpn "$pending/rules"
     issue_ip_443
+  elif [[ "$SUB_PROVIDER" == cloudflare ]]; then
+    issue_dns_certificate "$pending"
   fi
   SUB_ENABLED=1
   SUB_TOKEN="$(openssl rand -hex 24)"
   [[ "$SUB_TOKEN" =~ ^[0-9a-f]{48}$ ]] || die "无法生成随机订阅密钥"
   touched=1
+  if [[ "$SUB_PROVIDER" == cloudflare ]]; then
+    install -m 600 "$pending/cloudflare.token" "$ACME_DIR/cloudflare.token"
+    install -m 700 "$pending/issue-dns" "$ACME_DIR/issue-dns"
+    install -m 700 "$pending/reload-subscription" "$ACME_DIR/reload-subscription"
+  fi
+  if (( migrating )); then systemctl stop "$APP_NAME-subscriptions.service"; fi
   write_subscription_files existing
   write_sub_unit
   systemctl daemon-reload
   systemctl enable --now "$APP_NAME-subscriptions.service"
   subscription_probe || die "订阅自检失败"
-  if [[ "$SUB_PROVIDER" == lego ]]; then write_renewal; fi
+  if [[ "$SUB_PROVIDER" == lego || "$SUB_PROVIDER" == cloudflare ]]; then write_renewal; fi
   public_firewall subscription "$pending/rules"
   write_shares "$pending/share"
   mv -f "$pending/share" "$SHARE_FILE"
@@ -1364,9 +1526,13 @@ subscribe() (
   if [[ "$SUB_PROVIDER" == http ]]; then
     mv -f "$pending/rules" "$APP_DIR/http-rules"
   else
+    if (( migrating )) && [[ -f "$APP_DIR/http-rules" ]]; then
+      cat "$APP_DIR/http-rules" >>"$pending/rules"
+    fi
     cat "$pending/rules" >>"$APP_DIR/added-rules"
   fi
   trap - EXIT
+  if (( migrating )); then rm -f "$APP_DIR/http-rules"; fi
   rm -rf -- "$pending"
   print_link
 )
@@ -1491,6 +1657,7 @@ install_app() {
   local requested_clash_mixed_port="${CLASH_MIXED_PORT-}"
   load_state
   if [[ -s "$STATE_FILE" ]]; then
+    [[ "$SUB_PROVIDER" != cloudflare ]] || die "已启用域名 HTTPS 订阅。用 link 查看链接，update 更新内核。"
     [[ "$SUB_PROVIDER" != http ]] || die "已开启 HTTP 订阅。查看链接用 link，关闭明文订阅用 http-off。"
     [[ "$SUB_PROVIDER" != lego ]] || die "已启用 443 验证。查看订阅请运行 bash $0 link，更新内核请用 update"
     [[ "$ACTION" != install-file || "$SUB_ENABLED" == 0 ]] || die "已有 HTTPS 订阅，不做降级。请直接下载 $SUB_DIR/clash-all.yaml"
@@ -1613,6 +1780,11 @@ Ubuntu 24.04 / 26.04，amd64 或 arm64，需要 systemd 和独立公网 IPv4。
 仅关闭 HTTP 明文订阅并保留节点。
   bash vps-dual-public.sh http-off
 开通 HTTPS 订阅前，请阅读 Let's Encrypt 订户协议 https://letsencrypt.org/repository/ ，同意后选择对应命令。
+使用 Cloudflare 接管的新域名，从文件或 HTTP 模式直接升级到 HTTPS。无需开放 80 或 443 来验证域名。
+  bash vps-dual-public.sh subscribe-dns --agree-tos
+输入根域名和仅限该域名的 Zone Read、DNS Edit 令牌。令牌仅在 VPS 保存供续签，切勿分享。
+脚本为 sub.根域名 添加直连 A 记录，不覆盖冲突记录。保留订阅端口，更换订阅路径，旧 HTTP 链接失效。
+卸载后请在 Cloudflare 撤销专用令牌并删除不再需要的 sub 记录。
 已安装文件模式时，单独开通 HTTPS 订阅。TCP/443 用于验证和自动续签，默认 TCP/18081 提供订阅。
   bash vps-dual-public.sh subscribe --agree-tos
 仅验证并显示现有综合订阅链接。
@@ -1633,7 +1805,7 @@ EOF
 }
 
 case "$ACTION" in
-  subscribe|subscribe-http|link) subscribe "${2:-}" ;;
+  subscribe|subscribe-dns|subscribe-http|link) subscribe "${2:-}" ;;
   http-off) http_off ;;
   install|install-file) install_app "${2:-}" "${3:-}" ;;
   allow-current) replace_source ;;
