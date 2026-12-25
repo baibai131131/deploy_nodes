@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vps-dual-ads.sh - VLESS TCP REALITY + Hysteria2 dual-entry installer
 # Based on baibai131131/deploy_nodes@b7bba12fb04d66daa750c1623bcbf250922b4f5b.
-# Adds an authenticated SSH-local SOCKS5 listener and protects plaintext subscriptions.
+# Adds ten authenticated SSH-local SOCKS5 listeners and protects plaintext subscriptions.
 # Independent services and pinned release binaries. Run with help for details.
 
 set -Eeuo pipefail
@@ -22,6 +22,8 @@ readonly SUB_UNIT_FILE="/etc/systemd/system/${APP_NAME}-subscriptions.service"
 readonly XRAY_BIN="${APP_DIR}/bin/xray"
 readonly HYSTERIA_BIN="${APP_DIR}/bin/hysteria"
 readonly SUB_TOKEN_FILE="${APP_DIR}/subscription.token"
+declare -a ADS_PORTS=()
+declare -A ADS_USERS=() ADS_PASSWORDS=()
 
 ACTION="${1:-install}"
 [[ "$ACTION" == --* ]] && ACTION="${ACTION#--}"
@@ -49,6 +51,19 @@ valid_host() {
   [[ "$1" =~ ^[A-Za-z0-9._:-]+$ ]]
 }
 
+check_platform() {
+  [[ "$(uname -s)" == Linux ]] || die "请在 Linux VPS 的终端执行安装命令"
+  case "$(uname -m)" in
+    x86_64|amd64|aarch64|arm64) ;;
+    *) die "需要 amd64 或 arm64 架构的 Linux 系统" ;;
+  esac
+  if [[ -r /etc/os-release ]]; then
+    info "当前系统 $(. /etc/os-release && printf '%s' "${PRETTY_NAME:-Linux}") ($(uname -m))"
+  fi
+  need_cmd systemctl
+  [[ -d /run/systemd/system ]] || die "需要运行 systemd 的 VPS，未检测到 systemd"
+}
+
 install_dependencies() {
   local missing=() cmd
   for cmd in curl unzip openssl ip ss python3 sysctl; do
@@ -74,15 +89,27 @@ load_state() {
   if [[ -f "$STATE_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$STATE_FILE"
+    # The first release stored just one account. Keep it on its original port.
+    if [[ -z "${SOCKS_PORTS:-}" && -n "${SOCKS_PORT:-}" ]]; then
+      valid_port "$SOCKS_PORT" || die "旧版 SOCKS5 端口无效"
+      ADS_PORTS=("$SOCKS_PORT")
+      ADS_USERS[$SOCKS_PORT]="${SOCKS_USER:-}"
+      ADS_PASSWORDS[$SOCKS_PORT]="${SOCKS_PASS:-}"
+    elif [[ -n "${SOCKS_PORTS:-}" ]]; then
+      IFS=, read -r -a ADS_PORTS <<<"$SOCKS_PORTS"
+    fi
   fi
 }
 
 save_state() {
+  local port
   {
     printf 'SOCKS_ENABLED=%q\n' "$SOCKS_ENABLED"
-    printf 'SOCKS_PORT=%q\n' "$SOCKS_PORT"
-    printf 'SOCKS_USER=%q\n' "$SOCKS_USER"
-    printf 'SOCKS_PASS=%q\n' "$SOCKS_PASS"
+    printf 'SOCKS_PORTS=%q\n' "$SOCKS_PORTS"
+    for port in "${ADS_PORTS[@]}"; do
+      printf 'ADS_USERS[%s]=%q\n' "$port" "${ADS_USERS[$port]}"
+      printf 'ADS_PASSWORDS[%s]=%q\n' "$port" "${ADS_PASSWORDS[$port]}"
+    done
     printf 'UUID=%q\n' "$UUID"
     printf 'HY2_PASSWORD=%q\n' "$HY2_PASSWORD"
     printf 'HY2_OBFS_PASSWORD=%q\n' "$HY2_OBFS_PASSWORD"
@@ -228,8 +255,33 @@ check_listener() {
   fi
 }
 
+select_socks_ports() {
+  local start="$1" list="$2" port i
+  local -A seen=()
+  [[ -z "$start" || -z "$list" ]] || die "SOCKS_PORT 和 SOCKS_PORTS 只能指定一个"
+  if [[ -z "$start" && -z "$list" ]]; then
+    list="${SOCKS_PORTS:-}"
+  fi
+  if [[ -n "$list" ]]; then
+    [[ "$list" =~ ^([1-9][0-9]{0,4},){9}[1-9][0-9]{0,4}$ ]] || die "SOCKS_PORTS 需要 10 个用英文逗号分隔的端口"
+    IFS=, read -r -a ADS_PORTS <<<"$list"
+  else
+    start="${start:-${SOCKS_PORT:-30852}}"
+    valid_port "$start" && (( start <= 65526 )) || die "SOCKS_PORT 须为 1 到 65526，或使用 SOCKS_PORTS 单独指定 10 个端口"
+    ADS_PORTS=()
+    for ((i=0; i<10; i++)); do ADS_PORTS+=("$((start+i))"); done
+  fi
+  for port in "${ADS_PORTS[@]}"; do
+    valid_port "$port" || die "SOCKS5 端口无效 $port"
+    [[ -z "${seen[$port]:-}" ]] || die "SOCKS5 端口重复 $port"
+    seen[$port]=1
+  done
+  local IFS=,
+  SOCKS_PORTS="${ADS_PORTS[*]}"
+}
+
 check_ports() {
-  valid_port "$SOCKS_PORT" || die "SOCKS_PORT 无效"
+  local port
   [[ "$SOCKS_ENABLED" == 0 || "$SOCKS_ENABLED" == 1 ]] || die "SOCKS_ENABLED 只能是 0 或 1"
   if [[ "$SUB_ENABLED" == 1 && "$REALITY_PORT" == "$SUB_PORT" ]]; then
     die "订阅端口和 REALITY 端口重复"
@@ -238,9 +290,11 @@ check_ports() {
     die "订阅转发端口和 Clash 本地端口重复"
   fi
   if [[ "$SOCKS_ENABLED" == 1 ]]; then
-    [[ "$SOCKS_PORT" != "$REALITY_PORT" && "$SOCKS_PORT" != "$CLASH_MIXED_PORT" ]] || die "SOCKS5 端口冲突"
-    [[ "$SUB_ENABLED" == 0 || "$SOCKS_PORT" != "$SUB_PORT" ]] || die "SOCKS5 与订阅端口重复"
-    check_listener t "$SOCKS_PORT" "$APP_NAME.service"
+    for port in "${ADS_PORTS[@]}"; do
+      [[ "$port" != "$REALITY_PORT" && "$port" != "$CLASH_MIXED_PORT" ]] || die "SOCKS5 端口 $port 与 REALITY 或 Clash 冲突"
+      [[ "$SUB_ENABLED" == 0 || "$port" != "$SUB_PORT" ]] || die "SOCKS5 与订阅端口 $port 重复"
+      check_listener t "$port" "$APP_NAME.service"
+    done
   fi
   check_listener t "$REALITY_PORT" "$APP_NAME.service"
   check_listener u "$HY2_PORT" "$APP_NAME-hy2.service"
@@ -250,37 +304,52 @@ check_ports() {
 }
 
 prepare_socks() {
-  SOCKS_USER="${SOCKS_USER:-ads_$(openssl rand -hex 5)}"
-  SOCKS_PASS="${SOCKS_PASS:-$(openssl rand -hex 18)}"
-  [[ "$SOCKS_USER" =~ ^[a-zA-Z0-9_-]{1,64}$ && "$SOCKS_PASS" =~ ^[a-zA-Z0-9_-]{16,128}$ ]] || die "SOCKS5 凭据格式错误"
+  local port
+  for port in "${ADS_PORTS[@]}"; do
+    ADS_USERS[$port]="${ADS_USERS[$port]:-ads_${port}_$(openssl rand -hex 5)}"
+    ADS_PASSWORDS[$port]="${ADS_PASSWORDS[$port]:-$(openssl rand -hex 18)}"
+    [[ "${ADS_USERS[$port]}" =~ ^[a-zA-Z0-9_-]{1,64}$ && "${ADS_PASSWORDS[$port]}" =~ ^[a-zA-Z0-9_-]{16,128}$ ]] || die "SOCKS5 端口 $port 的凭据格式错误"
+  done
 }
 
 socks_probe() {
   [[ "${SOCKS_ENABLED:-0}" == 1 ]] || return 0
-  python3 - "$CONFIG_FILE" <<'PY'
+  python3 - "$CONFIG_FILE" "${ADS_PORTS[@]}" <<'PY'
 import json, socket, sys, time
 with open(sys.argv[1], encoding="utf-8") as f:
-    inbound = next(i for i in json.load(f)["inbounds"] if i["tag"] == "ads-socks5")
-user = inbound["settings"]["accounts"][0]
+    inbounds = [i for i in json.load(f)["inbounds"] if i["protocol"] == "socks"]
+if not inbounds or [i["port"] for i in inbounds] != list(map(int, sys.argv[2:])):
+    sys.exit("SOCKS5 配置与保存的端口列表不符")
 def field(value):
     data = value.encode()
     return bytes([len(data)]) + data
-for attempt in range(25):
-    try:
-        conn = socket.create_connection(("127.0.0.1", inbound["port"]), timeout=3)
-        break
-    except OSError:
-        if attempt == 24:
-            sys.exit("SOCKS5 未监听")
-        time.sleep(.2)
-with conn, conn.makefile("rb") as reader:
-    conn.sendall(bytes([5, 2, 0, 2]))
-    if reader.read(2) != bytes([5, 2]):
-        sys.exit("SOCKS5 未要求用户名密码")
-    conn.sendall(bytes([1]) + field(user["user"]) + field(user["pass"]))
-    if reader.read(2) != bytes([1, 0]):
-        sys.exit("SOCKS5 认证失败")
-print("SOCKS5 本机认证通过")
+users, passwords = set(), set()
+for inbound in inbounds:
+    port = inbound["port"]
+    settings = inbound["settings"]
+    if inbound["listen"] != "127.0.0.1" or settings.get("auth") != "password" or len(settings["accounts"]) != 1:
+        sys.exit(f"SOCKS5 端口 {port} 的监听地址或认证设置有误")
+    user = settings["accounts"][0]
+    if user["user"] in users or user["pass"] in passwords:
+        sys.exit(f"SOCKS5 端口 {port} 的账号或密码重复")
+    users.add(user["user"])
+    passwords.add(user["pass"])
+    for attempt in range(25):
+        try:
+            conn = socket.create_connection(("127.0.0.1", port), timeout=3)
+            break
+        except OSError:
+            if attempt == 24:
+                sys.exit(f"SOCKS5 端口 {port} 未监听")
+            time.sleep(.2)
+    with conn, conn.makefile("rb") as reader:
+        conn.sendall(bytes([5, 2, 0, 2]))
+        if reader.read(2) != bytes([5, 2]):
+            sys.exit(f"SOCKS5 端口 {port} 未要求用户名密码")
+        conn.sendall(bytes([1]) + field(user["user"]) + field(user["pass"]))
+        if reader.read(2) != bytes([1, 0]):
+            sys.exit(f"SOCKS5 端口 {port} 认证失败")
+print(f"SOCKS5 本机认证通过，共 {len(inbounds)} 个端口")
 PY
 }
 
@@ -288,19 +357,21 @@ write_config() {
   # Xray detects the configuration format from the final file extension.
   # Keep `.json` as the suffix while validating the candidate configuration.
   local candidate_config="${CONFIG_FILE%.json}.new.json"
-  local socks_entry=""
+  local socks_entry="" port
   if [[ "$SOCKS_ENABLED" == 1 ]]; then
-    socks_entry="$(cat <<EOF
+    for port in "${ADS_PORTS[@]}"; do
+      socks_entry+="$(cat <<EOF
     {
-      "tag": "ads-socks5",
+      "tag": "ads-socks5-${port}",
       "listen": "127.0.0.1",
-      "port": ${SOCKS_PORT},
+      "port": ${port},
       "protocol": "socks",
       "settings": {"auth": "password", "udp": false,
-                   "accounts": [{"user": "${SOCKS_USER}", "pass": "${SOCKS_PASS}"}]}
+                   "accounts": [{"user": "${ADS_USERS[$port]}", "pass": "${ADS_PASSWORDS[$port]}"}]}
     },
 EOF
-)"
+)"$'\n'
+    done
   fi
   cat >"$candidate_config" <<EOF
 {
@@ -846,8 +917,24 @@ uri_encode() {
   printf '%s' "$out"
 }
 
+print_tunnel() {
+  local port ssh_user="${SUDO_USER:-root}" ssh_port="${SSH_CONNECTION:-}"
+  local -a ports=()
+  if [[ "$SOCKS_ENABLED" == 1 ]]; then ports=("${ADS_PORTS[@]}"); fi
+  if [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" == http ]]; then ports+=("$SUB_PORT"); fi
+  (( ${#ports[@]} )) || return 0
+  ssh_port="${ssh_port##* }"
+  valid_port "$ssh_port" || ssh_port=22
+  [[ "$ssh_user" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || ssh_user=root
+  printf 'ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -p %s' "$ssh_port"
+  for port in "${ports[@]}"; do
+    printf ' -L 127.0.0.1:%s:127.0.0.1:%s' "$port" "$port"
+  done
+  printf ' %s@%s\n' "$ssh_user" "$SERVER_ADDR"
+}
+
 write_shares() {
-  local host insecure pin_arg sub_url_host
+  local host insecure pin_arg sub_url_host port tunnel
   host="$(uri_host)"
   insecure=0
   pin_arg=""
@@ -874,17 +961,17 @@ HY2：${SUB_SCHEME}://${sub_url_host}:${SUB_PORT}/${SUB_TOKEN}/clash-hy2.yaml
 EOF
   fi
   if [[ "$SOCKS_ENABLED" == 1 ]]; then
-    cat >>"$SHARE_FILE" <<EOF
-
-AdsPower：自定义 → Socks5（仅限 SSH 本地转发）
-主机：127.0.0.1    端口：${SOCKS_PORT}
-账号：${SOCKS_USER}
-密码：${SOCKS_PASS}
-FinalShell 本地隧道：127.0.0.1:${SOCKS_PORT} → 127.0.0.1:${SOCKS_PORT}
-EOF
+    {
+      printf '\nAdsPower 选择自定义 Socks5，每个环境用一行，默认共用本机出口 IP。\n'
+      printf '主机:端口:账号:密码\n'
+      for port in "${ADS_PORTS[@]}"; do
+        printf '127.0.0.1:%s:%s:%s\n' "$port" "${ADS_USERS[$port]}" "${ADS_PASSWORDS[$port]}"
+      done
+    } >>"$SHARE_FILE"
   fi
-  if [[ "$SUB_ENABLED" == 1 && "$SUB_SCHEME" == http ]]; then
-    printf '\n更新 Clash 订阅前先开启本地隧道 127.0.0.1:%s → 127.0.0.1:%s\n' "$SUB_PORT" "$SUB_PORT" >>"$SHARE_FILE"
+  tunnel="$(print_tunnel)"
+  if [[ -n "$tunnel" ]]; then
+    printf '\n在使用代理的电脑终端运行下面一整行。请核对 SSH 账号、端口和地址。使用 SOCKS5 或刷新本地订阅时保持窗口打开。\n%s\n' "$tunnel" >>"$SHARE_FILE"
   fi
   chmod 600 "$SHARE_FILE"
 }
@@ -1014,11 +1101,14 @@ uninstall_app() {
 
 install_app() {
   require_root
+  check_platform
   install_dependencies
   [[ ! -L "$APP_DIR" ]] || die "配置目录不能为符号链接"
   mkdir -p "$APP_DIR"
   chmod 700 "$APP_DIR"
   local requested_socks_enabled="${SOCKS_ENABLED-}" requested_socks_port="${SOCKS_PORT-}"
+  local requested_socks_ports="${SOCKS_PORTS-}"
+  unset SOCKS_PORT SOCKS_PORTS
   local requested_reality_port="${REALITY_PORT-}"
   local requested_hy2_port="${HY2_PORT-}"
   local requested_reality_sni="${REALITY_SNI-}"
@@ -1029,7 +1119,7 @@ install_app() {
   local requested_sub_enabled="${SUB_ENABLED-}"
   load_state
   SOCKS_ENABLED="${requested_socks_enabled:-${SOCKS_ENABLED:-1}}"
-  SOCKS_PORT="${requested_socks_port:-${SOCKS_PORT:-30852}}"
+  select_socks_ports "$requested_socks_port" "$requested_socks_ports"
   local old_reality_port="${REALITY_PORT-}"
   local old_hy2_port="${HY2_PORT-}"
   local old_sub_port="${SUB_PORT-}"
@@ -1120,23 +1210,24 @@ update_core() {
 
 usage() {
   cat <<'EOF'
-用法：sudo bash vps-dual-ads.sh [install|show|status|diagnose|restart|update|uninstall]
+用法：sudo bash vps-dual-ads.sh [install|show|tunnel|status|diagnose|restart|update|uninstall]
 独立版本：安装自己的核心、配置和 systemd 服务，不修改 vps-dual.sh 或 3X-UI。
-Linux amd64/arm64 + systemd，建议 Ubuntu 24.04。默认 install。
+需要 Linux amd64/arm64 和 systemd，默认 install。安装前会显示系统版本并检查端口。
 公网节点：VLESS REALITY TCP/14443，Hysteria2 UDP/18443。请在云安全组允许这两个端口。
 订阅：无正式证书仅在 127.0.0.1:18081 监听。用 SSH 本地转发同一端口后，
 在 Clash Verge 的订阅页导入 show 输出的 clash-all.yaml 链接。刷新订阅也要开隧道。
-AdsPower：自定义 Socks5，主机 127.0.0.1，端口 30852，账号密码见 show。
-FinalShell → SSH连接 → 隧道：添加两条“本地”，绑定和目标均为 127.0.0.1，
-监听端口/目标端口分别为 18081/18081、30852/30852。也可以在电脑上运行：
-  ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18081:127.0.0.1:18081 -L 127.0.0.1:30852:127.0.0.1:30852 root@你的VPS地址
-SOCKS5 走 SSH，不用在公网开放 30852。两种连接默认共用同一个 VPS 出口。
+AdsPower 选择自定义 Socks5，主机 127.0.0.1，默认 30852 到 30861 共 10 个端口。
+每个端口有独立账号密码，见 show。默认共用一个 VPS 出口 IP，无需向公网开放 SOCKS5。
+tunnel 打印一条 SSH 转发命令。复制到使用代理的电脑终端运行，核对 SSH 地址、账号、端口并保持连接。
+原单端口版执行 install 可扩展为 10 个连续端口，保留旧端口账号。重装系统后需重新导入订阅和账号。
 已有其他代理时可设 SOCKS_ENABLED=0，不新增本脚本的 SOCKS5，不读取外部账号。
 正式证书模式：提供域名、完整证书链和私钥后，订阅改为公网 HTTPS，需放行 TCP/18081。
   sudo HY2_SNI=sub.example.com HY2_CERT_FILE=/path/fullchain.pem HY2_KEY_FILE=/path/privkey.pem bash vps-dual-ads.sh install
 证书续签后执行 restart。show 包含敏感信息，勿外发。update 重新下载本版锁定的核心。
 自定义端口示例：
   sudo REALITY_PORT=14443 HY2_PORT=18443 SUB_PORT=18081 SOCKS_PORT=30852 bash vps-dual-ads.sh install
+也可以指定 10 个不连续的端口，重新执行 install 时仅保留仍在列表中的端口账号。
+  sudo SOCKS_PORTS=30852,31020,32030,33040,34050,35060,36070,37080,38090,39100 bash vps-dual-ads.sh install
 其他选项：SERVER_ADDR=公网IPv4或域名、REALITY_SNI=目标域名、CLASH_MIXED_PORT=7897、SUB_ENABLED=0
 EOF
 }
@@ -1144,6 +1235,7 @@ EOF
 case "$ACTION" in
   install)   install_app ;;
   show)      show_config ;;
+    tunnel)    require_root; [[ -f "$STATE_FILE" ]] || die "尚未安装"; load_state; print_tunnel ;;
   status)    require_root; load_state; systemctl --no-pager --full status "${APP_NAME}.service" "${APP_NAME}-hy2.service" || true; [[ "${SUB_ENABLED:-0}" == 1 ]] && systemctl --no-pager --full status "${APP_NAME}-subscriptions.service" || true ;;
   diagnose)  diagnose ;;
   restart)
