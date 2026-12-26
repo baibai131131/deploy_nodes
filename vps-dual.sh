@@ -52,7 +52,7 @@ valid_host() {
 
 install_dependencies() {
   local missing=() cmd
-  for cmd in curl unzip openssl ip ss python3 sysctl; do
+  for cmd in curl unzip openssl ip ss python3 sysctl flock; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
   done
   ((${#missing[@]} == 0)) && return 0
@@ -61,11 +61,11 @@ install_dependencies() {
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
-    apt-get install -y ca-certificates curl unzip openssl iproute2 python3 procps
+    apt-get install -y ca-certificates curl unzip openssl iproute2 python3 procps util-linux
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y ca-certificates curl unzip openssl iproute python3 procps-ng
+    dnf install -y ca-certificates curl unzip openssl iproute python3 procps-ng util-linux
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y ca-certificates curl unzip openssl iproute python3 procps-ng
+    yum install -y ca-certificates curl unzip openssl iproute python3 procps-ng util-linux
   else
     die "仅自动支持 apt/dnf/yum；请先安装 curl、unzip、openssl、iproute2、python3、procps"
   fi
@@ -276,16 +276,14 @@ make_certificate() {
   if [[ "$CERT_KIND" == "self-signed" ]]; then
     chmod 600 "$CERT_DIR/server.crt" "$CERT_DIR/server.key"
   fi
-  HY2_PIN_SHA256="$(openssl x509 -pubkey -in "$CERT_DIR/server.crt" 2>/dev/null | \
-    openssl pkey -pubin -outform DER 2>/dev/null | \
-    openssl dgst -sha256 -binary 2>/dev/null | base64 | tr -d '\r\n')"
   HY2_CERT_FINGERPRINT="$(openssl x509 -noout -fingerprint -sha256 -in "$CERT_DIR/server.crt" | cut -d= -f2)"
-  [[ -n "$HY2_PIN_SHA256" ]] || die "无法计算 HY2 证书指纹"
+  HY2_PIN_SHA256="$HY2_CERT_FINGERPRINT"
+  openssl x509 -in "$CERT_DIR/server.crt" -checkend 0 -noout >/dev/null || die "HY2 证书已过期，请先更新证书"
   [[ -n "$HY2_CERT_FINGERPRINT" ]] || die "无法计算 Mihomo 证书指纹"
 }
 
 check_reality_target() {
-  if ! timeout 5 bash -c "</dev/tcp/${REALITY_SNI}/443" 2>/dev/null; then
+  if ! timeout 8 openssl s_client -connect "$REALITY_SNI:443" -servername "$REALITY_SNI" -tls1_3 -verify_hostname "$REALITY_SNI" -verify_return_error </dev/null >/dev/null 2>&1; then
     warn "本机无法连接 REALITY 目标 ${REALITY_SNI}:443；配置仍会生成，但建议更换可直连且支持 TLS 1.3 的域名"
   fi
 }
@@ -293,6 +291,10 @@ check_reality_target() {
 write_config() {
   # Xray detects the configuration format from the final file extension.
   # Keep `.json` as the suffix while validating the candidate configuration.
+  local listen_addr='::'
+  if [[ ! -e /proc/net/if_inet6 || "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || true)" == 1 ]]; then
+    listen_addr=0.0.0.0
+  fi
   local candidate_config="${CONFIG_FILE%.json}.new.json"
   cat >"$candidate_config" <<EOF
 {
@@ -300,7 +302,7 @@ write_config() {
   "inbounds": [
     {
       "tag": "vless-reality-tcp",
-      "listen": "::",
+      "listen": "${listen_addr}",
       "port": ${REALITY_PORT},
       "protocol": "vless",
       "settings": {
@@ -351,9 +353,9 @@ EOF
 
 # Test the actual REALITY handshake against the local TCP listener. A config
 # syntax check or a successful TCP connect does not prove that clients can use it.
-tcp_local_probe() (
-  local work socks_port probe_pid='' code='' url
-  work="$(mktemp -d)"
+node_local_probe() (
+  local kind=$1 i work socks_port probe_pid='' code='' url
+  work="$(mktemp -d)" || return 1
   trap 'if [[ -n "$probe_pid" ]]; then kill "$probe_pid" 2>/dev/null || true; wait "$probe_pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
   socks_port="$(python3 - <<'PY'
 import socket
@@ -363,6 +365,24 @@ with socket.socket() as sock:
 PY
 )"
 
+  [[ "$socks_port" =~ ^[0-9]+$ ]] || return 1
+  if [[ "$kind" == HY2 ]]; then
+    cat >"$work/client.yaml" <<EOF
+server: 127.0.0.1:${HY2_PORT}
+auth: "${HY2_PASSWORD}"
+tls:
+  sni: "${HY2_SNI}"
+  insecure: false
+  ca: "${CERT_DIR}/server.crt"
+obfs:
+  type: salamander
+  salamander:
+    password: "${HY2_OBFS_PASSWORD}"
+socks5:
+  listen: 127.0.0.1:${socks_port}
+EOF
+    "$HYSTERIA_BIN" client -c "$work/client.yaml" >"$work/client.log" 2>&1 &
+  else
   python3 - "$work/client.json" "$socks_port" "$REALITY_PORT" "$UUID" \
     "$REALITY_SNI" "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" <<'PY'
 import json
@@ -388,8 +408,9 @@ config = {
 with open(path, "w", encoding="utf-8") as output:
     json.dump(config, output)
 PY
-  "$XRAY_BIN" run -test -config "$work/client.json" >/dev/null
+  "$XRAY_BIN" run -test -config "$work/client.json" >/dev/null || return 1
   "$XRAY_BIN" run -config "$work/client.json" >"$work/client.log" 2>&1 &
+  fi
   probe_pid=$!
 
   for ((i=0; i<25; i++)); do
@@ -398,18 +419,31 @@ PY
     sleep 0.2
   done
 
+  kill -0 "$probe_pid" 2>/dev/null || { warn "$kind 本机测试客户端启动失败"; return 1; }
   for url in https://www.gstatic.com/generate_204 https://www.cloudflare.com/cdn-cgi/trace; do
-    if code="$(curl --noproxy '' --socks5-hostname "127.0.0.1:${socks_port}" \
+    if code="$(curl -q --noproxy '' --socks5-hostname "127.0.0.1:${socks_port}" \
       --connect-timeout 5 --max-time 15 -sS -o /dev/null -w '%{http_code}' \
-      "$url" 2>/dev/null)" && [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
-      ok "TCP REALITY 本机握手及 HTTPS 出站测试通过（HTTP ${code}）"
+      "$url" 2>/dev/null)" && [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+      ok "$kind 本机握手及 HTTPS 出站测试通过（HTTP ${code}）"
       return 0
     fi
   done
-  warn "TCP REALITY 本机握手/出站测试失败；检查目标域名、密钥和 VPS 出站网络"
-  tail -n 10 "$work/client.log" >&2 || true
+  warn "$kind 本机握手/出站测试失败；检查目标域名、密钥和 VPS 出站网络"
+  grep -Eio "timeout|deadline exceeded|certificate expired|authentication failed|connection refused" "$work/client.log" | head -3 >&2 || true
   return 1
 )
+
+check_paths() {
+  local count=0
+  verify_node_ports || return 1
+  if node_local_probe TCP-REALITY; then count=$((count+1)); fi
+  if node_local_probe HY2; then count=$((count+1)); fi
+  case "$count" in
+    2) ok "两个节点都通过了本机握手及 HTTPS 出站测试" ;;
+    1) warn "只有一条线路通过，请先使用测试成功的节点" ;;
+    0) return 1 ;;
+  esac
+}
 
 write_hy2_config() {
   local sni_guard="strict"
@@ -486,6 +520,98 @@ proxies:
 EOF
 }
 
+# Check every socket owner. Xray may share a port with another Xray via
+# SO_REUSEPORT, even though a normal bind test would report EADDRINUSE.
+node_port() {
+  local protocol=$1 port=$2 unit=$3 action=$4 pid
+  pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
+  python3 - "$protocol" "$port" "$pid" "$action" <<'PY'
+import errno, os, pathlib, socket, sys
+proto, requested, pid, action = sys.argv[1:]
+requested = int(requested)
+own = set()
+if pid.isdigit() and int(pid) > 1:
+    try:
+        for fd in pathlib.Path('/proc',pid,'fd').iterdir():
+            try:
+                own.add(os.readlink(str(fd)))
+            except FileNotFoundError:
+                continue
+    except FileNotFoundError:
+        pass
+ports = {}
+for suffix in ('', '6'):
+    table = pathlib.Path('/proc/net',proto+suffix)
+    if not table.exists() and suffix:
+        continue
+    for row in table.read_text().splitlines()[1:]:
+        fields = row.split()
+        if proto == 'tcp' and fields[3] != '0A':
+            continue
+        port = int(fields[1].split(':')[1],16)
+        ports.setdefault(port,[]).append('socket:['+fields[9]+']' in own)
+if action == 'check':
+    sys.exit(0 if ports.get(requested) and all(ports[requested]) else 1)
+if ports.get(requested) and all(ports[requested]):
+    print(requested)
+    sys.exit(0)
+base = 24443 if proto == 'tcp' else 28443
+for port in [requested, *range(base,base+100)]:
+    if port in ports:
+        continue
+    try:
+        for family,addr in [(socket.AF_INET,'0.0.0.0'),(socket.AF_INET6,'::')]:
+            if family == socket.AF_INET6 and not pathlib.Path('/proc/net/if_inet6').exists():
+                continue
+            with socket.socket(family, socket.SOCK_STREAM if proto=='tcp' else socket.SOCK_DGRAM) as s:
+                if family == socket.AF_INET6:
+                    s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                if proto == 'tcp':
+                    s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                s.bind((addr,port))
+                if proto == 'tcp':
+                    s.listen(1)
+    except OSError as exc:
+        if family != socket.AF_INET6 or exc.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+            continue
+    print(port)
+    sys.exit(0)
+sys.exit('未找到空闲端口，请检查系统网络配置或手动指定端口')
+PY
+}
+
+choose_node_ports() {
+  local tcp udp
+  tcp=$(node_port tcp "$REALITY_PORT" "$APP_NAME.service" choose) || die "TCP 端口检测失败"
+  udp=$(node_port udp "$HY2_PORT" "$APP_NAME-hy2.service" choose) || die "UDP 端口检测失败"
+  if [[ "$tcp" != "$REALITY_PORT" ]]; then
+    warn "TCP/$REALITY_PORT 冲突，改用 TCP/$tcp。请同步安全组并更新订阅"
+    REALITY_PORT=$tcp
+    # A different service still needs the old firewall rule.
+    UFW_TCP_ADDED=0
+    FIREWALLD_TCP_ADDED=0
+  fi
+  if [[ "$udp" != "$HY2_PORT" ]]; then
+    warn "UDP/$HY2_PORT 冲突，改用 UDP/$udp。请同步安全组并更新订阅"
+    HY2_PORT=$udp
+    UFW_UDP_ADDED=0
+    FIREWALLD_UDP_ADDED=0
+  fi
+}
+
+verify_node_ports() {
+  local i
+  for ((i=0; i<20; i++)); do
+    if node_port tcp "$REALITY_PORT" "$APP_NAME.service" check &&
+       node_port udp "$HY2_PORT" "$APP_NAME-hy2.service" check; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  warn "TCP/$REALITY_PORT 或 UDP/$HY2_PORT 未由对应服务独占，请检查 ss -lntup"
+  return 1
+}
+
 choose_subscription_port() {
   [[ "$SUB_ENABLED" == 1 ]] || return 0
   local pid chosen
@@ -532,6 +658,8 @@ PY
   ) || die "订阅端口检测失败"
   if [[ "$chosen" != "$SUB_PORT" ]]; then
     warn "订阅端口 $SUB_PORT 已占用或与 REALITY 冲突，改用 TCP/$chosen"
+    SUB_UFW_ADDED=0
+    SUB_FIREWALLD_ADDED=0
     SUB_PORT=$chosen
   fi
 }
@@ -606,27 +734,29 @@ proxy-groups:
   - name: AUTO
     type: url-test
     proxies:
-      - HY2
       - TCP-REALITY
+      - HY2
     url: https://www.gstatic.com/generate_204
-    interval: 300
-    tolerance: 80
+    interval: 180
+    timeout: 6000
+    tolerance: 100
     lazy: true
   - name: FAILOVER
     type: fallback
     proxies:
-      - HY2
       - TCP-REALITY
+      - HY2
     url: https://www.gstatic.com/generate_204
-    interval: 60
+    interval: 30
+    timeout: 6000
     lazy: false
   - name: PROXY
     type: select
     proxies:
       - FAILOVER
       - AUTO
-      - HY2
       - TCP-REALITY
+      - HY2
       - DIRECT
 rules:
   - MATCH,PROXY
@@ -708,7 +838,7 @@ Wants=network-online.target
 Type=simple
 User=root
 ExecStart=${XRAY_BIN} run -config ${CONFIG_FILE}
-Restart=on-failure
+Restart=always
 RestartSec=3s
 LimitNOFILE=1048576
 NoNewPrivileges=true
@@ -772,7 +902,7 @@ Wants=network-online.target
 Type=simple
 User=root
 ExecStart=${sub_exec}
-Restart=on-failure
+Restart=always
 RestartSec=3s
 NoNewPrivileges=true
 PrivateTmp=true
@@ -925,7 +1055,7 @@ diagnose() {
   echo "== service =="
   systemctl --no-pager --full status "${APP_NAME}.service" || true
   systemctl --no-pager --full status "${APP_NAME}-hy2.service" || true
-  [[ "${SUB_ENABLED:-0}" == 1 ]] && systemctl --no-pager --full status "${APP_NAME}-subscriptions.service" || true
+  [[ "${SUB_ENABLED:-0}" == 1 ]] && systemctl is-active "${APP_NAME}-subscriptions.service" || true
   echo "== listeners =="
   ss -lntup | awk -v tcp=":${REALITY_PORT}" -v udp=":${HY2_PORT}" 'NR==1 || index($0,tcp) || index($0,udp)'
   echo "== HY2 stability tuning =="
@@ -948,6 +1078,8 @@ diagnose() {
   fi
   echo "== config test =="
   "$XRAY_BIN" run -test -config "$CONFIG_FILE"
+  if [[ "$SUB_ENABLED" == 1 ]]; then verify_subscription || warn "订阅验证失败"; fi
+  check_paths || warn "节点检查未通过"
   echo "== recent log =="
   journalctl -u "${APP_NAME}.service" -n 30 --no-pager || true
   journalctl -u "${APP_NAME}-hy2.service" -n 30 --no-pager || true
@@ -1025,6 +1157,8 @@ install_app() {
   require_root
   install_dependencies
   mkdir -p "$APP_DIR"
+  exec 9>"$APP_DIR/install.lock"
+  flock -n 9 || die "已有安装任务在运行"
   local requested_reality_port="${REALITY_PORT-}"
   local requested_hy2_port="${HY2_PORT-}"
   local requested_reality_sni="${REALITY_SNI-}"
@@ -1069,6 +1203,7 @@ install_app() {
   valid_name "$REALITY_SNI" || die "REALITY_SNI 格式无效"
   valid_host "$HY2_SNI" || die "HY2_SNI 格式无效"
   [[ -n "$SERVER_ADDR" ]] || die "无法检测公网地址，请设置 SERVER_ADDR=你的IP或域名"
+  choose_node_ports
   choose_subscription_port
   remove_old_firewall_if_ports_changed "$old_reality_port" "$old_hy2_port" "$old_sub_port"
 
@@ -1101,8 +1236,8 @@ install_app() {
     }
     verify_subscription || die "订阅校验未通过，请检查 TCP/$SUB_PORT"
   fi
-  tcp_local_probe || die "TCP REALITY 实际连通性测试未通过；未将该节点标记为可用"
-  ok "双入口部署完成"
+  check_paths || die "节点检查失败，请根据上方提示检查端口、出站网络、DNS 或证书"
+  info "本机检测不覆盖公网入站。请放行 TCP/$REALITY_PORT、UDP/$HY2_PORT，并在 Clash 选择 FAILOVER"
   show_config
 }
 
@@ -1131,6 +1266,7 @@ usage() {
   SERVER_ADDR=VPS公网IP或域名
   HY2_CERT_FILE=/证书/fullchain.pem HY2_KEY_FILE=/证书/privkey.pem
   SUB_PORT=18080 SUB_ENABLED=1 CLASH_MIXED_PORT=7897
+  节点冲突时 TCP 从 24443、UDP 从 28443 开始选择空闲端口。
   订阅端口冲突时向后查找，最多检查 100 个端口。请使用安装结束时显示的地址。
 
 示例：
