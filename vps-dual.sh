@@ -486,6 +486,85 @@ proxies:
 EOF
 }
 
+choose_subscription_port() {
+  [[ "$SUB_ENABLED" == 1 ]] || return 0
+  local pid chosen
+  pid=$(systemctl show -p MainPID --value "${APP_NAME}-subscriptions.service" 2>/dev/null || true)
+  chosen=$(python3 - "$SUB_PORT" "$REALITY_PORT" "$pid" <<'PY'
+import errno, os, pathlib, socket, sys
+start, reality = map(int, sys.argv[1:3])
+pid = sys.argv[3]
+
+# A running instance of this exact unit can reuse its own wildcard listener.
+def owns_listener(port):
+    if not pid.isdigit() or int(pid) <= 1:
+        return False
+    try:
+        fds = pathlib.Path('/proc', pid, 'fd')
+        sockets = {os.readlink(str(f)) for f in fds.iterdir()}
+        for line in pathlib.Path('/proc/net/tcp').read_text().splitlines()[1:]:
+            row = line.split()
+            if (row[1] == '00000000:%04X' % port and row[3] == '0A'
+                    and 'socket:[' + row[9] + ']' in sockets):
+                return True
+    except OSError:
+        pass
+    return False
+
+for port in range(start, min(start+100, 65536)):
+    if port == reality:
+        continue
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(('0.0.0.0', port))
+            sock.listen(1)
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            if not owns_listener(port):
+                continue
+    print(port)
+    break
+else:
+    sys.exit('没有可用的订阅端口，请另设 SUB_PORT')
+PY
+  ) || die "订阅端口检测失败"
+  if [[ "$chosen" != "$SUB_PORT" ]]; then
+    warn "订阅端口 $SUB_PORT 已占用或与 REALITY 冲突，改用 TCP/$chosen"
+    SUB_PORT=$chosen
+  fi
+}
+
+verify_subscription() {
+  python3 - "$SUB_PORT" "$SUB_SCHEME" "$SUB_DIR" "$SUB_TOKEN" <<'PY'
+import http.client, pathlib, ssl, sys, time
+port, scheme, root, token = sys.argv[1:]
+for attempt in range(12):
+    if scheme == 'https':
+        # Only the loopback readiness check uses the locally installed certificate.
+        ctx = ssl.create_default_context(cafile=str(pathlib.Path(root).parent/'tls/server.crt'))
+        ctx.check_hostname = False
+        conn = http.client.HTTPSConnection('127.0.0.1', int(port), timeout=2, context=ctx)
+    else:
+        conn = http.client.HTTPConnection('127.0.0.1', int(port), timeout=2)
+    try:
+        for name in ('clash-all.yaml', 'clash-tcp.yaml', 'clash-hy2.yaml'):
+            conn.request('GET', '/' + token + '/' + name)
+            response = conn.getresponse()
+            expected = (pathlib.Path(root)/name).read_bytes()
+            if response.status != 200 or response.read(len(expected)+1) != expected:
+                sys.exit('订阅响应与本机文件不符: ' + name)
+        break
+    except (OSError, http.client.HTTPException):
+        if attempt == 11:
+            sys.exit('订阅服务本机下载验证失败')
+        time.sleep(0.25)
+    finally:
+        conn.close()
+PY
+}
+
 write_subscription_files() {
   mkdir -p "$SUB_DIR"
   {
@@ -724,7 +803,8 @@ EOF
     systemctl restart "${APP_NAME}-hy2.service"
   fi
   if [[ "$SUB_ENABLED" == 1 ]]; then
-    systemctl enable --now "${APP_NAME}-subscriptions.service"
+    systemctl enable "${APP_NAME}-subscriptions.service"
+    systemctl restart "${APP_NAME}-subscriptions.service"
   fi
 }
 
@@ -989,6 +1069,7 @@ install_app() {
   valid_name "$REALITY_SNI" || die "REALITY_SNI 格式无效"
   valid_host "$HY2_SNI" || die "HY2_SNI 格式无效"
   [[ -n "$SERVER_ADDR" ]] || die "无法检测公网地址，请设置 SERVER_ADDR=你的IP或域名"
+  choose_subscription_port
   remove_old_firewall_if_ports_changed "$old_reality_port" "$old_hy2_port" "$old_sub_port"
 
   install_xray
@@ -1018,6 +1099,7 @@ install_app() {
       journalctl -u "${APP_NAME}-subscriptions.service" -n 30 --no-pager || true
       die "订阅服务未能启动"
     }
+    verify_subscription || die "订阅校验未通过，请检查 TCP/$SUB_PORT"
   fi
   tcp_local_probe || die "TCP REALITY 实际连通性测试未通过；未将该节点标记为可用"
   ok "双入口部署完成"
@@ -1049,6 +1131,7 @@ usage() {
   SERVER_ADDR=VPS公网IP或域名
   HY2_CERT_FILE=/证书/fullchain.pem HY2_KEY_FILE=/证书/privkey.pem
   SUB_PORT=18080 SUB_ENABLED=1 CLASH_MIXED_PORT=7897
+  订阅端口冲突时向后查找，最多检查 100 个端口。请使用安装结束时显示的地址。
 
 示例：
   sudo REALITY_PORT=443 HY2_PORT=8443 bash vps-dual.sh install
